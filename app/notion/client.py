@@ -51,6 +51,8 @@ class MediaEnrichment:
     genres: list[str] | None = None
     format_name: str | None = None
     site_url: str | None = None
+    romaji: str | None = None
+    english: str | None = None
 
 
 def _paragraph_block(text: str) -> dict[str, Any]:
@@ -272,18 +274,14 @@ class NotionClient:
 
         blocks = template_blocks if template_blocks is not None else await self._list_block_children(page_id)
 
-        if enrichment and enrichment.description:
-            await self._fill_body_blocks(page_id, blocks, enrichment.description)
-            return
-
-        if self._has_generated_content(blocks, title):
-            return
-
-        await self._request(
-            "PATCH",
-            f"https://api.notion.com/v1/blocks/{page_id}/children",
-            json={"children": self._build_fallback_blocks(title, item_type)},
-        )
+        if enrichment:
+            await self._enrich_template_blocks(page_id, blocks, enrichment)
+        elif not self._has_generated_content(blocks, title):
+            await self._request(
+                "PATCH",
+                f"https://api.notion.com/v1/blocks/{page_id}/children",
+                json={"children": self._build_fallback_blocks(title, item_type)},
+            )
 
     async def _build_properties(
         self,
@@ -321,12 +319,37 @@ class NotionClient:
                 properties["Score"] = score_payload
 
         if enrichment:
-            if enrichment.genres and "Genres" in schema:
-                if schema["Genres"].get("type") == "multi_select":
-                    properties["Genres"] = _multi_select_prop(enrichment.genres)
-            if enrichment.format_name and "Format" in schema:
-                if schema["Format"].get("type") == "select":
-                    properties["Format"] = _select_prop(enrichment.format_name.replace("_", " ").title())
+            if enrichment.genres:
+                for genre_key in ("Genres", "Genre"):
+                    if genre_key in schema:
+                        prop_type = schema[genre_key].get("type")
+                        if prop_type == "multi_select":
+                            properties[genre_key] = _multi_select_prop(enrichment.genres)
+                        elif prop_type == "select":
+                            properties[genre_key] = _select_prop(enrichment.genres[0])
+                        break
+            if enrichment.format_name:
+                for fmt_key in ("Format", "format"):
+                    if fmt_key in schema and schema[fmt_key].get("type") == "select":
+                        properties[fmt_key] = _select_prop(
+                            enrichment.format_name.replace("_", " ").title()
+                        )
+                        break
+            if enrichment.cover_url:
+                for cover_key in ("Cover", "cover"):
+                    if cover_key in schema:
+                        prop_type = schema[cover_key].get("type")
+                        if prop_type == "url":
+                            properties[cover_key] = _url_prop(enrichment.cover_url)
+                        elif prop_type == "files":
+                            properties[cover_key] = {
+                                "files": [{
+                                    "type": "external",
+                                    "name": "cover",
+                                    "external": {"url": enrichment.cover_url},
+                                }]
+                            }
+                        break
             if enrichment.site_url:
                 for url_key in ("URL", "AniList URL", "AniList", "Link", "Site"):
                     if url_key in schema and schema[url_key].get("type") == "url":
@@ -446,12 +469,118 @@ class NotionClient:
             _bulleted_item_block("Source: Telegram"),
         ]
 
+    async def _enrich_template_blocks(
+        self,
+        page_id: str,
+        blocks: list[dict[str, Any]],
+        enrichment: MediaEnrichment,
+    ) -> None:
+        """Walk the template blocks and fill every known placeholder with enrichment data.
+        Never inserts new top-level blocks — only updates existing ones.
+        """
+        logger.info(
+            "Enriching template blocks [page_id=%s, block_count=%d]",
+            page_id,
+            len(blocks),
+        )
+        for block in blocks:
+            block_type = block.get("type", "")
+            block_id = block.get("id", "")
+            if not block_id:
+                continue
+
+            # ── Image block → set cover URL ──────────────────────────────────
+            if block_type == "image" and enrichment.cover_url:
+                await self._update_image_block(block_id, enrichment.cover_url)
+                continue
+
+            # ── Toggle / Callout → look for Description section ──────────────
+            if block_type in {"toggle", "callout"} and enrichment.description:
+                block_text = _extract_block_text(block).lower()
+                if "description" in block_text:
+                    children = await self._list_block_children(block_id)
+                    await self._fill_first_empty_paragraph(block_id, children, enrichment.description)
+                continue
+
+            # ── Bullet items → fill Notes placeholders ───────────────────────
+            if block_type == "bulleted_list_item":
+                block_text = _extract_block_text(block)
+                filled = self._resolve_notes_placeholder(block_text, enrichment)
+                if filled is not None:
+                    await self._update_block_text(block_id, block_type, filled)
+
+    async def _fill_first_empty_paragraph(
+        self,
+        parent_id: str,
+        children: list[dict[str, Any]],
+        text: str,
+    ) -> None:
+        """Update the first empty paragraph block inside a parent (e.g. toggle children)."""
+        _TEXT_TYPES = {"paragraph", "bulleted_list_item", "numbered_list_item"}
+        for child in children:
+            child_type = child.get("type", "")
+            child_id = child.get("id", "")
+            if not child_id or child_type not in _TEXT_TYPES:
+                continue
+            rich_text = (child.get(child_type) or {}).get("rich_text") or []
+            existing = "".join(
+                (item.get("plain_text") or item.get("text", {}).get("content", "")).strip()
+                for item in rich_text
+            )
+            if not existing:
+                await self._update_block_text(child_id, child_type, text[:2000])
+                return
+
+    async def _update_image_block(self, block_id: str, url: str) -> None:
+        await self._request(
+            "PATCH",
+            f"https://api.notion.com/v1/blocks/{block_id}",
+            json={
+                "image": {
+                    "type": "external",
+                    "external": {"url": url},
+                }
+            },
+        )
+
+    async def _update_block_text(
+        self, block_id: str, block_type: str, text: str
+    ) -> None:
+        await self._request(
+            "PATCH",
+            f"https://api.notion.com/v1/blocks/{block_id}",
+            json={
+                block_type: {
+                    "rich_text": [{"type": "text", "text": {"content": text}}],
+                }
+            },
+        )
+
+    @staticmethod
+    def _resolve_notes_placeholder(
+        block_text: str,
+        enrichment: MediaEnrichment,
+    ) -> str | None:
+        """Return the filled text for a Notes bullet placeholder, or None if not a match."""
+        lower = block_text.strip().lower()
+        # Match "Romaji:" or "Romaji: " (empty value after colon)
+        if lower.startswith("romaji"):
+            value = enrichment.romaji or ""
+            return f"Romaji: {value}"
+        # Match "Name (EN):" / "Name(EN):" / "Name (EN)" variants
+        if lower.startswith("name") and "en" in lower:
+            value = enrichment.english or enrichment.romaji or ""
+            return f"Name (EN): {value}"
+        # Match "Format:"
+        if lower.startswith("format"):
+            value = (enrichment.format_name or "").replace("_", " ").title()
+            return f"Format: {value}"
+        return None
+
     async def _fill_body_blocks(
         self, page_id: str, blocks: list[dict[str, Any]], description: str
     ) -> None:
-        """Update the first empty paragraph block with the description text.
-        Never inserts new blocks — only updates existing ones.
-        """
+        """Legacy fallback: update the first empty top-level paragraph."""
         _TEXT_BLOCK_TYPES = {"paragraph", "bulleted_list_item", "numbered_list_item"}
         for block in blocks:
             block_type = block.get("type")
@@ -468,19 +597,6 @@ class NotionClient:
             if not existing_text:
                 await self._update_block_text(block_id, block_type, description[:2000])
                 return
-
-    async def _update_block_text(
-        self, block_id: str, block_type: str, text: str
-    ) -> None:
-        await self._request(
-            "PATCH",
-            f"https://api.notion.com/v1/blocks/{block_id}",
-            json={
-                block_type: {
-                    "rich_text": [{"type": "text", "text": {"content": text}}],
-                }
-            },
-        )
 
     def _has_generated_content(self, blocks: list[dict[str, Any]], title: str) -> bool:
         expected = {

@@ -5,15 +5,15 @@ import logging
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from app.media.anilist import AniListClient, AniListMedia
+from app.media.anilist import AniListClient, AniListMedia, AniListResult
 from app.notion.client import MediaEnrichment, NotionAPIError, NotionClient, NotionPageResult
 
 logger = logging.getLogger(__name__)
 
 SUPPORTED_TYPES = ("anime", "serie", "movie")
 
-# Maximum number of synonym options shown in confirmation message
-_MAX_SYNONYMS = 10
+# Maximum options shown when listing / confirming results
+_MAX_OPTIONS = 15
 
 
 class TelegramGateway(Protocol):
@@ -26,9 +26,17 @@ class ProcessResult:
 
 
 @dataclass
-class _ConfirmationState:
+class _SelectionState:
+    """Waiting for user to pick from the initial Page-list results."""
     item_type: str
-    original_title: str
+    options: list[AniListResult] = field(default_factory=list)
+
+
+@dataclass
+class _ConfirmationState:
+    """Waiting for user to confirm/pick when a Media result doesn't match exactly."""
+    item_type: str
+    searched_romaji: str
     api_media: AniListMedia
     options: list[str] = field(default_factory=list)
 
@@ -47,11 +55,15 @@ class MediaService:
         self._dry_run = dry_run
         self._contact_name = contact_name
         self._pending_input_mode: dict[int, str] = {}
+        self._pending_selection: dict[int, _SelectionState] = {}
         self._pending_confirmation: dict[int, _ConfirmationState] = {}
         self._anilist = AniListClient()
 
     def is_waiting_for_title(self, chat_id: int) -> bool:
         return chat_id in self._pending_input_mode
+
+    def is_waiting_for_selection(self, chat_id: int) -> bool:
+        return chat_id in self._pending_selection
 
     def is_waiting_for_confirmation(self, chat_id: int) -> bool:
         return chat_id in self._pending_confirmation
@@ -64,6 +76,7 @@ class MediaService:
 
     def clear_all_pending(self, chat_id: int) -> None:
         self._pending_input_mode.pop(chat_id, None)
+        self._pending_selection.pop(chat_id, None)
         self._pending_confirmation.pop(chat_id, None)
 
     def clear_input_mode(self, chat_id: int) -> None:
@@ -95,63 +108,78 @@ class MediaService:
         return await self._save_media(chat_id=chat_id, item_type=item_type, title=title)
 
     async def process_confirmation(self, *, chat_id: int, choice_text: str) -> ProcessResult:
-        state = self._pending_confirmation.pop(chat_id, None)
-        if state is None:
-            return ProcessResult(message=self._idle_message())
+        # --- Phase 1: user picks from the initial Page-list ---
+        if chat_id in self._pending_selection:
+            return await self._handle_selection_choice(chat_id, choice_text)
+        # --- Phase 2: user resolves a Media-match mismatch ---
+        if chat_id in self._pending_confirmation:
+            return await self._handle_confirmation_choice(chat_id, choice_text)
+        return ProcessResult(message=self._idle_message())
 
+    async def _handle_selection_choice(self, chat_id: int, choice_text: str) -> ProcessResult:
+        state = self._pending_selection.pop(chat_id)
         text = choice_text.strip()
 
         if text.lower() in {"/cancel", "cancel"}:
+            return self._cancelled_message()
+
+        if not text.isdigit() or not (1 <= int(text) <= len(state.options)):
+            self._pending_selection[chat_id] = state
             return ProcessResult(
-                message=(
-                    f"❌ Cancelled. Send <code>/addanime</code> again whenever you're ready, "
-                    f"{html.escape(self._contact_name)}."
-                )
+                message=f"⚠️ Reply with a number between 1 and {len(state.options)}, or /cancel."
             )
+
+        chosen = state.options[int(text) - 1]
+        logger.info(
+            "Selection choice [chat_id=%s]: #%s → %r (romaji: %r)",
+            chat_id, text, chosen.display_title, chosen.romaji,
+        )
+        return await self._fetch_media_and_save(chat_id, state.item_type, chosen.romaji)
+
+    async def _handle_confirmation_choice(self, chat_id: int, choice_text: str) -> ProcessResult:
+        state = self._pending_confirmation.pop(chat_id)
+        text = choice_text.strip()
+
+        if text.lower() in {"/cancel", "cancel"}:
+            return self._cancelled_message()
 
         if not text.isdigit() or not (1 <= int(text) <= len(state.options)):
             self._pending_confirmation[chat_id] = state
             return ProcessResult(
-                message=(
-                    f"⚠️ Please reply with a number between 1 and {len(state.options)}, "
-                    f"or send /cancel to abort."
-                )
+                message=f"⚠️ Reply with a number between 1 and {len(state.options)}, or /cancel."
             )
 
         chosen_title = state.options[int(text) - 1]
         logger.info(
             "Confirmation choice [chat_id=%s]: %r → re-searching as %r",
-            chat_id, state.original_title, chosen_title,
+            chat_id, state.searched_romaji, chosen_title,
         )
+        return await self._fetch_media_and_save(chat_id, state.item_type, chosen_title)
 
-        await self._telegram.send_message(
-            chat_id, self._searching_message(chosen_title)
-        )
+    async def _fetch_media_and_save(
+        self, chat_id: int, item_type: str, romaji: str
+    ) -> ProcessResult:
+        """Search AniList Media by romaji; loop back to confirmation if still no exact match."""
+        await self._telegram.send_message(chat_id, self._searching_message(romaji))
 
-        anilist_media = await self._anilist.search_anime(chosen_title)
+        anilist_media = await self._anilist.search_anime(romaji)
 
-        if anilist_media is not None and not self._titles_match(chosen_title, anilist_media):
-            options = self._build_confirmation_options(anilist_media)
+        if anilist_media is not None and not self._titles_match(romaji, anilist_media):
+            options = self._build_match_options(anilist_media)
             self._pending_confirmation[chat_id] = _ConfirmationState(
-                item_type=state.item_type,
-                original_title=chosen_title,
+                item_type=item_type,
+                searched_romaji=romaji,
                 api_media=anilist_media,
                 options=options,
             )
             return ProcessResult(
-                message=self._confirmation_message(chosen_title, anilist_media, options)
+                message=self._confirmation_message(romaji, anilist_media, options)
             )
 
         enrichment = self._build_enrichment(anilist_media) if anilist_media else None
-        await self._telegram.send_message(
-            chat_id, self._progress_message(state.item_type, chosen_title)
-        )
-
+        await self._telegram.send_message(chat_id, self._progress_message(item_type, romaji))
         return await self._do_notion_save(
-            chat_id=chat_id,
-            item_type=state.item_type,
-            title=chosen_title,
-            enrichment=enrichment,
+            chat_id=chat_id, item_type=item_type, title=romaji, enrichment=enrichment
         )
 
     async def _save_media(self, *, chat_id: int, item_type: str, title: str) -> ProcessResult:
@@ -162,31 +190,25 @@ class MediaService:
             self.start_title_mode(chat_id, item_type)
             return ProcessResult(message=self._prompt_for_title(item_type))
 
-        enrichment: MediaEnrichment | None = None
-
         if item_type == "anime":
             await self._telegram.send_message(chat_id, self._searching_message(clean_title))
-            anilist_media = await self._anilist.search_anime(clean_title)
+            results = await self._anilist.search_anime_list(clean_title)
 
-            if anilist_media is not None:
-                if not self._titles_match(clean_title, anilist_media):
-                    options = self._build_confirmation_options(anilist_media)
-                    self._pending_confirmation[chat_id] = _ConfirmationState(
-                        item_type=item_type,
-                        original_title=clean_title,
-                        api_media=anilist_media,
-                        options=options,
-                    )
-                    return ProcessResult(
-                        message=self._confirmation_message(clean_title, anilist_media, options)
-                    )
-                enrichment = self._build_enrichment(anilist_media)
+            if results:
+                capped = results[:_MAX_OPTIONS]
+                self._pending_selection[chat_id] = _SelectionState(
+                    item_type=item_type,
+                    options=capped,
+                )
+                return ProcessResult(message=self._selection_message(clean_title, capped))
+
+            # No results from list — fall through to save without enrichment
             await self._telegram.send_message(chat_id, self._progress_message(item_type, clean_title))
         else:
             await self._telegram.send_message(chat_id, self._progress_message(item_type, clean_title))
 
         return await self._do_notion_save(
-            chat_id=chat_id, item_type=item_type, title=clean_title, enrichment=enrichment
+            chat_id=chat_id, item_type=item_type, title=clean_title, enrichment=None
         )
 
     async def _do_notion_save(
@@ -229,6 +251,8 @@ class MediaService:
             genres=media.genres or None,
             format_name=media.format,
             site_url=media.site_url,
+            romaji=media.romaji or None,
+            english=media.english or None,
         )
 
     @staticmethod
@@ -240,7 +264,8 @@ class MediaService:
         )
 
     @staticmethod
-    def _build_confirmation_options(media: AniListMedia) -> list[str]:
+    def _build_match_options(media: AniListMedia) -> list[str]:
+        """Options shown when a Media result doesn't exactly match the searched romaji."""
         seen: set[str] = set()
         options: list[str] = []
         for candidate in [media.display_title, media.romaji] + (media.synonyms or []):
@@ -248,9 +273,17 @@ class MediaService:
             if candidate.strip() and key not in seen:
                 seen.add(key)
                 options.append(candidate.strip())
-            if len(options) >= _MAX_SYNONYMS:
+            if len(options) >= _MAX_OPTIONS:
                 break
         return options
+
+    def _cancelled_message(self) -> ProcessResult:
+        return ProcessResult(
+            message=(
+                f"❌ Cancelled. Send <code>/addanime</code> again whenever you're ready, "
+                f"{html.escape(self._contact_name)}."
+            )
+        )
 
     def _prompt_for_title(self, item_type: str) -> str:
         return (
@@ -261,11 +294,23 @@ class MediaService:
     def _searching_message(self, title: str) -> str:
         return f"🔍 Looking up <b>{html.escape(title)}</b> on AniList..."
 
+    def _selection_message(self, original: str, results: list[AniListResult]) -> str:
+        lines = [
+            f"🔍 Results for <b>{html.escape(original)}</b>:",
+            "",
+        ]
+        for i, r in enumerate(results, 1):
+            fmt = f" <i>({r.format})</i>" if r.format else ""
+            lines.append(f"{i}. {html.escape(r.display_title)}{fmt}")
+        lines.append("")
+        lines.append("Reply with the number, or /cancel to abort.")
+        return "\n".join(lines)
+
     def _confirmation_message(
-        self, original: str, media: AniListMedia, options: list[str]
+        self, searched: str, media: AniListMedia, options: list[str]
     ) -> str:
         lines = [
-            f"🔍 I searched for <b>{html.escape(original)}</b> and found:",
+            f"🔍 I searched for <b>{html.escape(searched)}</b> and found:",
             f"<b>{html.escape(media.display_title)}</b>",
             "",
             "That doesn't look like an exact match. Which title should I save?",

@@ -30,6 +30,22 @@ query ($search: String, $type: MediaType) {
 }
 """
 
+_GRAPHQL_LIST_QUERY = """
+query ($search: String, $page: Int, $perPage: Int) {
+  Page(page: $page, perPage: $perPage) {
+    media(search: $search, type: ANIME, sort: SEARCH_MATCH) {
+      id
+      title {
+        romaji
+        english
+      }
+      format
+      type
+    }
+  }
+}
+"""
+
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
 
@@ -38,6 +54,19 @@ def _strip_html(text: str) -> str:
     cleaned = _HTML_TAG_RE.sub("", text)
     cleaned = _MULTI_NEWLINE_RE.sub("\n\n", cleaned)
     return cleaned.strip()
+
+
+@dataclass
+class AniListResult:
+    """Lightweight result from the Page list query."""
+    id: int
+    romaji: str
+    english: str | None
+    format: str | None
+
+    @property
+    def display_title(self) -> str:
+        return self.english or self.romaji
 
 
 @dataclass
@@ -66,6 +95,48 @@ class AniListClient:
 
     async def close(self) -> None:
         await self._client.aclose()
+
+    async def search_anime_list(self, title: str, per_page: int = 50) -> list[AniListResult]:
+        """Return a ranked list of anime matching the search term."""
+        try:
+            response = await self._client.post(
+                ANILIST_GRAPHQL_URL,
+                json={
+                    "query": _GRAPHQL_LIST_QUERY,
+                    "variables": {"search": title, "page": 1, "perPage": per_page},
+                },
+            )
+            response.raise_for_status()
+            data = response.json()
+        except httpx.HTTPError as exc:
+            logger.warning("AniList list request failed: %s", exc)
+            return []
+
+        errors = data.get("errors")
+        if errors:
+            logger.warning("AniList list errors for %r: %s", title, errors)
+            return []
+
+        media_list = ((data.get("data") or {}).get("Page") or {}).get("media") or []
+        results: list[AniListResult] = []
+        for item in media_list:
+            title_data = item.get("title") or {}
+            romaji = (title_data.get("romaji") or "").strip()
+            if not romaji:
+                continue
+            results.append(AniListResult(
+                id=item.get("id") or 0,
+                romaji=romaji,
+                english=(title_data.get("english") or "").strip() or None,
+                format=item.get("format") or None,
+            ))
+        logger.info(
+            "AniList list for %r: %d results — %s",
+            title,
+            len(results),
+            ", ".join(r.display_title for r in results[:5]),
+        )
+        return results
 
     async def search_anime(self, title: str) -> AniListMedia | None:
         try:

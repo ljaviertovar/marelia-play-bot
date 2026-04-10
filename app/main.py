@@ -103,7 +103,10 @@ async def telegram_webhook(request: Request) -> dict[str, bool]:
     try:
         if command is None:
             text = (update.message.text or "").strip()
-            if text and media_service.is_waiting_for_confirmation(chat_id):
+            if text and (
+                media_service.is_waiting_for_selection(chat_id)
+                or media_service.is_waiting_for_confirmation(chat_id)
+            ):
                 result = await media_service.process_confirmation(chat_id=chat_id, choice_text=text)
             elif text and media_service.is_waiting_for_title(chat_id):
                 result = await media_service.process_pending_title(chat_id=chat_id, title=text)
