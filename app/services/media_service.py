@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import html
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
-from app.notion.client import NotionAPIError, NotionClient, NotionPageResult
+from app.media.anilist import AniListClient, AniListMedia
+from app.notion.client import MediaEnrichment, NotionAPIError, NotionClient, NotionPageResult
 
 logger = logging.getLogger(__name__)
 
 SUPPORTED_TYPES = ("anime", "serie", "movie")
+
+# Maximum number of synonym options shown in confirmation message
+_MAX_SYNONYMS = 10
 
 
 class TelegramGateway(Protocol):
@@ -19,6 +23,14 @@ class TelegramGateway(Protocol):
 @dataclass
 class ProcessResult:
     message: str
+
+
+@dataclass
+class _ConfirmationState:
+    item_type: str
+    original_title: str
+    api_media: AniListMedia
+    options: list[str] = field(default_factory=list)
 
 
 class MediaService:
@@ -35,15 +47,24 @@ class MediaService:
         self._dry_run = dry_run
         self._contact_name = contact_name
         self._pending_input_mode: dict[int, str] = {}
+        self._pending_confirmation: dict[int, _ConfirmationState] = {}
+        self._anilist = AniListClient()
 
     def is_waiting_for_title(self, chat_id: int) -> bool:
         return chat_id in self._pending_input_mode
+
+    def is_waiting_for_confirmation(self, chat_id: int) -> bool:
+        return chat_id in self._pending_confirmation
 
     def get_pending_type(self, chat_id: int) -> str | None:
         return self._pending_input_mode.get(chat_id)
 
     def start_title_mode(self, chat_id: int, item_type: str) -> None:
         self._pending_input_mode[chat_id] = item_type
+
+    def clear_all_pending(self, chat_id: int) -> None:
+        self._pending_input_mode.pop(chat_id, None)
+        self._pending_confirmation.pop(chat_id, None)
 
     def clear_input_mode(self, chat_id: int) -> None:
         self._pending_input_mode.pop(chat_id, None)
@@ -57,11 +78,11 @@ class MediaService:
     ) -> ProcessResult:
         if item_type not in SUPPORTED_TYPES:
             raise ValueError(f"Unsupported media type: {item_type}")
+        self.clear_all_pending(chat_id)
         if title is None or not title.strip():
             self.start_title_mode(chat_id, item_type)
             return ProcessResult(message=self._prompt_for_title(item_type))
 
-        self.clear_input_mode(chat_id)
         return await self._save_media(chat_id=chat_id, item_type=item_type, title=title)
 
     async def process_pending_title(self, *, chat_id: int, title: str) -> ProcessResult:
@@ -73,6 +94,66 @@ class MediaService:
 
         return await self._save_media(chat_id=chat_id, item_type=item_type, title=title)
 
+    async def process_confirmation(self, *, chat_id: int, choice_text: str) -> ProcessResult:
+        state = self._pending_confirmation.pop(chat_id, None)
+        if state is None:
+            return ProcessResult(message=self._idle_message())
+
+        text = choice_text.strip()
+
+        if text.lower() in {"/cancel", "cancel"}:
+            return ProcessResult(
+                message=(
+                    f"❌ Cancelled. Send <code>/addanime</code> again whenever you're ready, "
+                    f"{html.escape(self._contact_name)}."
+                )
+            )
+
+        if not text.isdigit() or not (1 <= int(text) <= len(state.options)):
+            self._pending_confirmation[chat_id] = state
+            return ProcessResult(
+                message=(
+                    f"⚠️ Please reply with a number between 1 and {len(state.options)}, "
+                    f"or send /cancel to abort."
+                )
+            )
+
+        chosen_title = state.options[int(text) - 1]
+        logger.info(
+            "Confirmation choice [chat_id=%s]: %r → re-searching as %r",
+            chat_id, state.original_title, chosen_title,
+        )
+
+        await self._telegram.send_message(
+            chat_id, self._searching_message(chosen_title)
+        )
+
+        anilist_media = await self._anilist.search_anime(chosen_title)
+
+        if anilist_media is not None and not self._titles_match(chosen_title, anilist_media):
+            options = self._build_confirmation_options(anilist_media)
+            self._pending_confirmation[chat_id] = _ConfirmationState(
+                item_type=state.item_type,
+                original_title=chosen_title,
+                api_media=anilist_media,
+                options=options,
+            )
+            return ProcessResult(
+                message=self._confirmation_message(chosen_title, anilist_media, options)
+            )
+
+        enrichment = self._build_enrichment(anilist_media) if anilist_media else None
+        await self._telegram.send_message(
+            chat_id, self._progress_message(state.item_type, chosen_title)
+        )
+
+        return await self._do_notion_save(
+            chat_id=chat_id,
+            item_type=state.item_type,
+            title=chosen_title,
+            enrichment=enrichment,
+        )
+
     async def _save_media(self, *, chat_id: int, item_type: str, title: str) -> ProcessResult:
         clean_title = title.strip()
         logger.info("Processing %s request [chat_id=%s, title=%r]", item_type, chat_id, clean_title)
@@ -81,8 +162,41 @@ class MediaService:
             self.start_title_mode(chat_id, item_type)
             return ProcessResult(message=self._prompt_for_title(item_type))
 
-        await self._telegram.send_message(chat_id, self._progress_message(item_type, clean_title))
+        enrichment: MediaEnrichment | None = None
 
+        if item_type == "anime":
+            await self._telegram.send_message(chat_id, self._searching_message(clean_title))
+            anilist_media = await self._anilist.search_anime(clean_title)
+
+            if anilist_media is not None:
+                if not self._titles_match(clean_title, anilist_media):
+                    options = self._build_confirmation_options(anilist_media)
+                    self._pending_confirmation[chat_id] = _ConfirmationState(
+                        item_type=item_type,
+                        original_title=clean_title,
+                        api_media=anilist_media,
+                        options=options,
+                    )
+                    return ProcessResult(
+                        message=self._confirmation_message(clean_title, anilist_media, options)
+                    )
+                enrichment = self._build_enrichment(anilist_media)
+            await self._telegram.send_message(chat_id, self._progress_message(item_type, clean_title))
+        else:
+            await self._telegram.send_message(chat_id, self._progress_message(item_type, clean_title))
+
+        return await self._do_notion_save(
+            chat_id=chat_id, item_type=item_type, title=clean_title, enrichment=enrichment
+        )
+
+    async def _do_notion_save(
+        self,
+        *,
+        chat_id: int,
+        item_type: str,
+        title: str,
+        enrichment: MediaEnrichment | None,
+    ) -> ProcessResult:
         if self._notion is None:
             return ProcessResult(message=self._notion_not_ready_message())
 
@@ -90,25 +204,78 @@ class MediaService:
             return ProcessResult(
                 message=(
                     f"🧪 Done! {html.escape(self._contact_name)}\n\n"
-                    f"I'd get <b>{html.escape(clean_title)}</b> ready in your {html.escape(self._collection_label(item_type))} list."
+                    f"I'd get <b>{html.escape(title)}</b> ready in your "
+                    f"{html.escape(self._collection_label(item_type))} list."
                 )
             )
 
         try:
-            result = await self._notion.save_media_page(clean_title, item_type)
+            result = await self._notion.save_media_page(
+                title, item_type, enrichment=enrichment
+            )
         except ValueError:
             return ProcessResult(message=self._database_not_ready_message(item_type))
         except NotionAPIError as exc:
             logger.warning("Notion save failed for %s: %s", item_type, exc)
             return ProcessResult(message=self._notion_error_message(exc))
 
-        return ProcessResult(message=self._success_message(item_type, clean_title, result))
+        return ProcessResult(message=self._success_message(item_type, title, result))
+
+    @staticmethod
+    def _build_enrichment(media: AniListMedia) -> MediaEnrichment:
+        return MediaEnrichment(
+            cover_url=media.cover_image_url,
+            description=media.description,
+            genres=media.genres or None,
+            format_name=media.format,
+            site_url=media.site_url,
+        )
+
+    @staticmethod
+    def _titles_match(user_title: str, media: AniListMedia) -> bool:
+        normalized = user_title.strip().lower()
+        return (
+            normalized == (media.romaji or "").lower()
+            or normalized == (media.english or "").lower()
+        )
+
+    @staticmethod
+    def _build_confirmation_options(media: AniListMedia) -> list[str]:
+        seen: set[str] = set()
+        options: list[str] = []
+        for candidate in [media.display_title, media.romaji] + (media.synonyms or []):
+            key = candidate.strip().lower()
+            if candidate.strip() and key not in seen:
+                seen.add(key)
+                options.append(candidate.strip())
+            if len(options) >= _MAX_SYNONYMS:
+                break
+        return options
 
     def _prompt_for_title(self, item_type: str) -> str:
         return (
             f"😉 Got it! {html.escape(self._contact_name)}.\n\n"
             f"Now send me the {self._icon(item_type)} {html.escape(self._label(item_type))} title."
         )
+
+    def _searching_message(self, title: str) -> str:
+        return f"🔍 Looking up <b>{html.escape(title)}</b> on AniList..."
+
+    def _confirmation_message(
+        self, original: str, media: AniListMedia, options: list[str]
+    ) -> str:
+        lines = [
+            f"🔍 I searched for <b>{html.escape(original)}</b> and found:",
+            f"<b>{html.escape(media.display_title)}</b>",
+            "",
+            "That doesn't look like an exact match. Which title should I save?",
+            "",
+        ]
+        for i, opt in enumerate(options, 1):
+            lines.append(f"{i}. {html.escape(opt)}")
+        lines.append("")
+        lines.append("Reply with the number, or /cancel to abort.")
+        return "\n".join(lines)
 
     def _progress_message(self, item_type: str, title: str) -> str:
         return (

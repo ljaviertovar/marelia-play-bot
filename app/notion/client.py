@@ -34,6 +34,25 @@ def _number_prop(value: int | float) -> dict[str, Any]:
     return {"number": value}
 
 
+def _multi_select_prop(names: list[str]) -> dict[str, Any]:
+    return {"multi_select": [{"name": n} for n in names]}
+
+
+def _url_prop(url: str) -> dict[str, Any]:
+    return {"url": url}
+
+
+@dataclass(frozen=True)
+class MediaEnrichment:
+    """Enrichment data from an external API (e.g. AniList) to apply to a Notion page."""
+
+    cover_url: str | None = None
+    description: str | None = None
+    genres: list[str] | None = None
+    format_name: str | None = None
+    site_url: str | None = None
+
+
 def _paragraph_block(text: str) -> dict[str, Any]:
     return {
         "object": "block",
@@ -157,13 +176,22 @@ class NotionClient:
         results = flatten_notion_pages(response.json())
         return [page for page in results if page.page_id]
 
-    async def save_media_page(self, title: str, item_type: str) -> NotionPageResult:
+    async def save_media_page(
+        self,
+        title: str,
+        item_type: str,
+        *,
+        enrichment: MediaEnrichment | None = None,
+    ) -> NotionPageResult:
         matches = await self.search_by_title(title, item_type)
         existing = next((page for page in matches if self._matches_type(page, item_type)), None)
         if existing:
             await self._apply_template_to_page(existing.page_id, item_type)
             await self._wait_for_template(existing.page_id)
-            await self._populate_page(existing.page_id, title, item_type, existing_page=existing)
+            await self._populate_page(
+                existing.page_id, title, item_type,
+                existing_page=existing, enrichment=enrichment,
+            )
             return NotionPageResult(
                 page_id=existing.page_id,
                 page_url=existing.page_url,
@@ -173,8 +201,11 @@ class NotionClient:
 
         created = await self._create_blank_page(title, item_type)
         await self._apply_template_to_page(created.page_id, item_type)
-        await self._wait_for_template(created.page_id)
-        await self._populate_page(created.page_id, title, item_type, existing_page=None)
+        blocks = await self._wait_for_template(created.page_id)
+        await self._populate_page(
+            created.page_id, title, item_type,
+            existing_page=None, enrichment=enrichment, template_blocks=blocks,
+        )
         return created
 
     async def _create_blank_page(self, title: str, item_type: str) -> NotionPageResult:
@@ -215,25 +246,43 @@ class NotionClient:
         item_type: str,
         *,
         existing_page: NotionMediaRecord | None,
+        enrichment: MediaEnrichment | None = None,
+        template_blocks: list[dict[str, Any]] | None = None,
     ) -> None:
-        properties = await self._build_properties(item_type, title, existing_page=existing_page)
+        page_patch: dict[str, Any] = {}
+
+        properties = await self._build_properties(
+            item_type, title, existing_page=existing_page, enrichment=enrichment,
+        )
         if properties:
+            page_patch["properties"] = properties
+
+        if enrichment and enrichment.cover_url:
+            page_patch["cover"] = {
+                "type": "external",
+                "external": {"url": enrichment.cover_url},
+            }
+
+        if page_patch:
             await self._request(
                 "PATCH",
                 f"https://api.notion.com/v1/pages/{page_id}",
-                json={"properties": properties},
+                json=page_patch,
             )
 
-        blocks = await self._list_block_children(page_id)
+        blocks = template_blocks if template_blocks is not None else await self._list_block_children(page_id)
+
+        if enrichment and enrichment.description:
+            await self._fill_body_blocks(page_id, blocks, enrichment.description)
+            return
+
         if self._has_generated_content(blocks, title):
             return
 
         await self._request(
             "PATCH",
             f"https://api.notion.com/v1/blocks/{page_id}/children",
-            json={
-                "children": self._build_fallback_blocks(title, item_type),
-            },
+            json={"children": self._build_fallback_blocks(title, item_type)},
         )
 
     async def _build_properties(
@@ -242,6 +291,7 @@ class NotionClient:
         title: str,
         *,
         existing_page: NotionMediaRecord | None,
+        enrichment: MediaEnrichment | None = None,
     ) -> dict[str, Any]:
         schema = await self._get_database_properties(item_type)
         properties: dict[str, Any] = {}
@@ -269,6 +319,19 @@ class NotionClient:
             score_payload = self._build_default_property_payload(schema["Score"], "TBD")
             if score_payload is not None:
                 properties["Score"] = score_payload
+
+        if enrichment:
+            if enrichment.genres and "Genres" in schema:
+                if schema["Genres"].get("type") == "multi_select":
+                    properties["Genres"] = _multi_select_prop(enrichment.genres)
+            if enrichment.format_name and "Format" in schema:
+                if schema["Format"].get("type") == "select":
+                    properties["Format"] = _select_prop(enrichment.format_name.replace("_", " ").title())
+            if enrichment.site_url:
+                for url_key in ("URL", "AniList URL", "AniList", "Link", "Site"):
+                    if url_key in schema and schema[url_key].get("type") == "url":
+                        properties[url_key] = _url_prop(enrichment.site_url)
+                        break
 
         return properties
 
@@ -382,6 +445,42 @@ class NotionClient:
             _bulleted_item_block(f"Type: {label}"),
             _bulleted_item_block("Source: Telegram"),
         ]
+
+    async def _fill_body_blocks(
+        self, page_id: str, blocks: list[dict[str, Any]], description: str
+    ) -> None:
+        """Update the first empty paragraph block with the description text.
+        Never inserts new blocks — only updates existing ones.
+        """
+        _TEXT_BLOCK_TYPES = {"paragraph", "bulleted_list_item", "numbered_list_item"}
+        for block in blocks:
+            block_type = block.get("type")
+            if block_type not in _TEXT_BLOCK_TYPES:
+                continue
+            block_id = block.get("id")
+            if not block_id:
+                continue
+            rich_text = (block.get(block_type) or {}).get("rich_text") or []
+            existing_text = "".join(
+                (item.get("plain_text") or item.get("text", {}).get("content", "")).strip()
+                for item in rich_text
+            )
+            if not existing_text:
+                await self._update_block_text(block_id, block_type, description[:2000])
+                return
+
+    async def _update_block_text(
+        self, block_id: str, block_type: str, text: str
+    ) -> None:
+        await self._request(
+            "PATCH",
+            f"https://api.notion.com/v1/blocks/{block_id}",
+            json={
+                block_type: {
+                    "rich_text": [{"type": "text", "text": {"content": text}}],
+                }
+            },
+        )
 
     def _has_generated_content(self, blocks: list[dict[str, Any]], title: str) -> bool:
         expected = {
