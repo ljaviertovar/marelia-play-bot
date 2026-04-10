@@ -53,11 +53,6 @@ curl -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/setWebhook" \
   -d '{"url":"https://TU_DOMINIO/telegram/webhook"}'
 ```
 
-## Notas del scaffold
-- El alta en Notion ya funciona con una pagina nueva en la base configurada.
-- La deteccion de duplicados se hace por `tipo + titulo normalizado`.
-- Los template IDs quedaron en `Settings` y en el cliente para que podamos conectar la logica exacta de templates despues, segun el esquema real de tu workspace.
-
 ## Tests
 ```bash
 pytest -q
