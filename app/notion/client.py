@@ -26,6 +26,14 @@ def _rich_text_prop(text: str) -> dict[str, Any]:
     return {"rich_text": [{"text": {"content": text}}]}
 
 
+def _status_prop(name: str) -> dict[str, Any]:
+    return {"status": {"name": name}}
+
+
+def _number_prop(value: int | float) -> dict[str, Any]:
+    return {"number": value}
+
+
 def _paragraph_block(text: str) -> dict[str, Any]:
     return {
         "object": "block",
@@ -155,7 +163,7 @@ class NotionClient:
         if existing:
             await self._apply_template_to_page(existing.page_id, item_type)
             await self._wait_for_template(existing.page_id)
-            await self._populate_page(existing.page_id, title, item_type)
+            await self._populate_page(existing.page_id, title, item_type, existing_page=existing)
             return NotionPageResult(
                 page_id=existing.page_id,
                 page_url=existing.page_url,
@@ -166,7 +174,7 @@ class NotionClient:
         created = await self._create_blank_page(title, item_type)
         await self._apply_template_to_page(created.page_id, item_type)
         await self._wait_for_template(created.page_id)
-        await self._populate_page(created.page_id, title, item_type)
+        await self._populate_page(created.page_id, title, item_type, existing_page=None)
         return created
 
     async def _create_blank_page(self, title: str, item_type: str) -> NotionPageResult:
@@ -200,8 +208,15 @@ class NotionClient:
             },
         )
 
-    async def _populate_page(self, page_id: str, title: str, item_type: str) -> None:
-        properties = await self._build_properties(item_type, title)
+    async def _populate_page(
+        self,
+        page_id: str,
+        title: str,
+        item_type: str,
+        *,
+        existing_page: NotionMediaRecord | None,
+    ) -> None:
+        properties = await self._build_properties(item_type, title, existing_page=existing_page)
         if properties:
             await self._request(
                 "PATCH",
@@ -221,9 +236,17 @@ class NotionClient:
             },
         )
 
-    async def _build_properties(self, item_type: str, title: str) -> dict[str, Any]:
+    async def _build_properties(
+        self,
+        item_type: str,
+        title: str,
+        *,
+        existing_page: NotionMediaRecord | None,
+    ) -> dict[str, Any]:
         schema = await self._get_database_properties(item_type)
         properties: dict[str, Any] = {}
+        raw_properties = existing_page.raw_properties if existing_page is not None else {}
+        is_new_page = existing_page is None
 
         if "Name" in schema:
             properties["Name"] = _title_prop(title)
@@ -236,6 +259,16 @@ class NotionClient:
 
         if "Source" in schema:
             properties["Source"] = _rich_text_prop("Telegram")
+
+        if "Status" in schema and (is_new_page or self._is_property_empty(raw_properties.get("Status"))):
+            status_payload = self._build_default_property_payload(schema["Status"], "To Watch")
+            if status_payload is not None:
+                properties["Status"] = status_payload
+
+        if "Score" in schema and (is_new_page or self._is_property_empty(raw_properties.get("Score"))):
+            score_payload = self._build_default_property_payload(schema["Score"], "TBD")
+            if score_payload is not None:
+                properties["Score"] = score_payload
 
         return properties
 
@@ -283,10 +316,31 @@ class NotionClient:
         )
         payload = response.json()
         properties = payload.get("properties")
-        if not isinstance(properties, dict):
-            properties = {}
+        if not isinstance(properties, dict) or not properties:
+            # Notion API 2026-03-11 no longer returns properties in the DB response.
+            # Fall back to inferring the schema from a sample data source query.
+            properties = await self._infer_schema_from_data_source(item_type)
         self._database_properties[item_type] = properties
         return properties
+
+    async def _infer_schema_from_data_source(self, item_type: str) -> dict[str, dict[str, Any]]:
+        try:
+            data_source_id = await self._get_data_source_id(item_type)
+            response = await self._request(
+                "POST",
+                f"https://api.notion.com/v1/data_sources/{data_source_id}/query",
+                json={"page_size": 1},
+            )
+            results = response.json().get("results") or []
+            if results:
+                page_props = results[0].get("properties") or {}
+                return {
+                    name: {"type": prop.get("type", ""), "id": prop.get("id", "")}
+                    for name, prop in page_props.items()
+                }
+        except Exception:
+            logger.warning("Could not infer database schema for %r from data source", item_type)
+        return {}
 
     async def _wait_for_template(
         self,
@@ -344,6 +398,48 @@ class NotionClient:
         if not page.media_type:
             return True
         return page.media_type.strip().lower() == item_type.lower()
+
+    def _build_default_property_payload(
+        self,
+        schema_property: dict[str, Any],
+        default_text: str,
+    ) -> dict[str, Any] | None:
+        property_type = schema_property.get("type")
+        if property_type == "status":
+            return _status_prop(default_text)
+        if property_type == "select":
+            return _select_prop(default_text)
+        if property_type == "rich_text":
+            return _rich_text_prop(default_text)
+        if property_type == "number":
+            try:
+                return _number_prop(float(default_text))
+            except ValueError:
+                return None
+        return None
+
+    def _is_property_empty(self, prop: dict[str, Any] | None) -> bool:
+        if not prop or not isinstance(prop, dict):
+            return True
+
+        property_type = prop.get("type")
+        if property_type == "status":
+            return not ((prop.get("status") or {}).get("name") or "").strip()
+        if property_type == "select":
+            return not ((prop.get("select") or {}).get("name") or "").strip()
+        if property_type == "rich_text":
+            return not any(
+                (item.get("plain_text") or item.get("text", {}).get("content", "")).strip()
+                for item in (prop.get("rich_text") or [])
+            )
+        if property_type == "number":
+            return prop.get("number") is None
+        if property_type == "title":
+            return not any(
+                (item.get("plain_text") or item.get("text", {}).get("content", "")).strip()
+                for item in (prop.get("title") or [])
+            )
+        return False
 
     async def _request(
         self,

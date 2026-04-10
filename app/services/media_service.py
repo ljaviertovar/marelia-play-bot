@@ -106,8 +106,8 @@ class MediaService:
 
     def _prompt_for_title(self, item_type: str) -> str:
         return (
-            f"{self._icon(item_type)} Got it!, {html.escape(self._contact_name)}.\n\n"
-            f"Now send me the {html.escape(self._label(item_type))} title."
+            f"😉 Got it! {html.escape(self._contact_name)}.\n\n"
+            f"Now send me the {self._icon(item_type)} {html.escape(self._label(item_type))} title."
         )
 
     def _progress_message(self, item_type: str, title: str) -> str:
