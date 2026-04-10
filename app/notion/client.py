@@ -489,23 +489,61 @@ class NotionClient:
             if not block_id:
                 continue
 
-            # ── Image block → set cover URL ──────────────────────────────────
+            block_text_raw = _extract_block_text(block)
+            logger.info(
+                "  Block [type=%s, id=%s, text=%r]",
+                block_type,
+                block_id,
+                block_text_raw[:80],
+            )
+
+            # ── Image block → set cover URL ───────────────────────────────────
             if block_type == "image" and enrichment.cover_url:
+                logger.info("    → updating image block")
                 await self._update_image_block(block_id, enrichment.cover_url)
                 continue
 
-            # ── Toggle / Callout → look for Description section ──────────────
-            if block_type in {"toggle", "callout"} and enrichment.description:
-                block_text = _extract_block_text(block).lower()
-                if "description" in block_text:
-                    children = await self._list_block_children(block_id)
-                    await self._fill_first_empty_paragraph(block_id, children, enrichment.description)
+            # ── column_list → recurse into columns to find image blocks ───────
+            if block_type == "column_list":
+                columns = await self._list_block_children(block_id)
+                for column in columns:
+                    col_id = column.get("id", "")
+                    if not col_id:
+                        continue
+                    col_children = await self._list_block_children(col_id)
+                    for col_block in col_children:
+                        cb_type = col_block.get("type", "")
+                        cb_id = col_block.get("id", "")
+                        if cb_type == "image" and enrichment.cover_url and cb_id:
+                            logger.info("    → updating image block inside column_list")
+                            await self._update_image_block(cb_id, enrichment.cover_url)
                 continue
 
-            # ── Bullet items → fill Notes placeholders ───────────────────────
+            # ── Toggle / Callout → look for Description section ───────────────
+            if block_type in {"toggle", "callout"} and enrichment.description:
+                block_text = block_text_raw.lower()
+                logger.info(
+                    "    → toggle/callout, contains 'description': %s",
+                    "description" in block_text,
+                )
+                if "description" in block_text:
+                    children = await self._list_block_children(block_id)
+                    logger.info("      children count: %d", len(children))
+                    if children:
+                        await self._fill_first_empty_paragraph(block_id, children, enrichment.description)
+                    else:
+                        # Callout is empty — append description as a new child paragraph
+                        await self._request(
+                            "PATCH",
+                            f"https://api.notion.com/v1/blocks/{block_id}/children",
+                            json={"children": [_paragraph_block(enrichment.description[:2000])]},
+                        )
+                        logger.info("      → appended description paragraph to empty callout")
+                continue
+
+            # ── Bullet items → fill Notes placeholders ────────────────────────
             if block_type == "bulleted_list_item":
-                block_text = _extract_block_text(block)
-                filled = self._resolve_notes_placeholder(block_text, enrichment)
+                filled = self._resolve_notes_placeholder(block_text_raw, enrichment)
                 if filled is not None:
                     await self._update_block_text(block_id, block_type, filled)
 
@@ -537,7 +575,6 @@ class NotionClient:
             f"https://api.notion.com/v1/blocks/{block_id}",
             json={
                 "image": {
-                    "type": "external",
                     "external": {"url": url},
                 }
             },
