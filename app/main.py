@@ -36,9 +36,11 @@ telegram_client = TelegramClient(settings.telegram_bot_token)
 notion_client = None
 if (
     settings.notion_api_key
-    and settings.notion_anime_database_id
-    and settings.notion_serie_database_id
-    and settings.notion_movie_database_id
+    and (
+        settings.notion_anime_database_id
+        or settings.notion_serie_database_id
+        or settings.notion_movie_database_id
+    )
 ):
     notion_client = NotionClient(
         settings.notion_api_key,
@@ -59,7 +61,7 @@ media_service = MediaService(
 def _hello_message() -> str:
     name = html.escape(settings.telegram_contact_name)
     return (
-        f"Hi {name}👋 \n\n"
+        f"Hi {name} 👋 \n\n"
         "I can add entries to your Notion media database.\n"
         "Use <code>/addanime &lt;title&gt;</code>, "
         "<code>/addserie &lt;title&gt;</code>, or "

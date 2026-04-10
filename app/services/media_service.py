@@ -56,18 +56,54 @@ class MediaService:
     ) -> ProcessResult:
         if item_type not in SUPPORTED_TYPES:
             raise ValueError(f"Unsupported media type: {item_type}")
+        if title is None or not title.strip():
+            self.start_title_mode(chat_id, item_type)
+            return ProcessResult(
+                message=(
+                    f"😉 Got it! {html.escape(self._contact_name)}.\n\n"
+                    f"Tell me the {html.escape(self._label(item_type))} title and I'll add it to your 📱 List."
+                )
+            )
+
         self.clear_input_mode(chat_id)
-        return ProcessResult(message=f"Hola {html.escape(self._contact_name)}")
+        return await self._upsert_media(chat_id=chat_id, item_type=item_type, title=title)
 
     async def process_pending_title(self, *, chat_id: int, title: str) -> ProcessResult:
+        item_type = self.get_pending_type(chat_id)
         self.clear_input_mode(chat_id)
-        return ProcessResult(message=f"Hola {html.escape(self._contact_name)}")
+
+        if item_type is None:
+            return ProcessResult(message=f"Hola {html.escape(self._contact_name)}")
+
+        return await self._upsert_media(chat_id=chat_id, item_type=item_type, title=title)
 
     async def _upsert_media(self, *, chat_id: int, item_type: str, title: str) -> ProcessResult:
         clean_title = title.strip()
         logger.info("Processing %s request [chat_id=%s, title=%r]", item_type, chat_id, clean_title)
 
-        matches = await self._notion.search_by_title(clean_title)
+        if not clean_title:
+            self.start_title_mode(chat_id, item_type)
+            return ProcessResult(
+                message=(
+                    f"Tell me the {html.escape(self._label(item_type))} title and I'll add it to Notion."
+                )
+            )
+
+        if self._notion is None:
+            return ProcessResult(
+                message=(
+                    "⚠️ Notion is not configured yet, so I can't save this entry right now."
+                )
+            )
+
+        try:
+            matches = await self._notion.search_by_title(clean_title)
+        except ValueError:
+            return ProcessResult(
+                message=(
+                    f"⚠️ The Notion database for {html.escape(self._label(item_type))} is not configured yet."
+                )
+            )
         duplicate = find_matching_page(matches, item_type.capitalize(), clean_title)
         if duplicate:
             return ProcessResult(
@@ -85,7 +121,14 @@ class MediaService:
                 )
             )
 
-        page_id = await self._notion.create_media_page(clean_title, item_type)
+        try:
+            page_id = await self._notion.create_media_page(clean_title, item_type)
+        except ValueError:
+            return ProcessResult(
+                message=(
+                    f"⚠️ The Notion database for {html.escape(self._label(item_type))} is not configured yet."
+                )
+            )
         return ProcessResult(
             message=(
                 f"✅ {self._label(item_type).capitalize()} <b>{html.escape(clean_title)}</b> added to Notion.\n"

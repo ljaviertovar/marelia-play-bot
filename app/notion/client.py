@@ -25,9 +25,9 @@ class NotionClient:
         self,
         api_key: str,
         *,
-        anime_database_id: str,
-        serie_database_id: str,
-        movie_database_id: str,
+        anime_database_id: str | None,
+        serie_database_id: str | None,
+        movie_database_id: str | None,
         anime_template_id: str | None,
         serie_template_id: str | None,
         movie_template_id: str | None,
@@ -58,6 +58,8 @@ class NotionClient:
     async def search_by_title(self, title: str) -> list[NotionMediaRecord]:
         results: list[NotionMediaRecord] = []
         for database_id in self._database_ids.values():
+            if not database_id:
+                continue
             response = await self._client.post(
                 f"https://api.notion.com/v1/databases/{database_id}/query",
                 json={
@@ -73,6 +75,8 @@ class NotionClient:
 
     async def create_media_page(self, title: str, item_type: str) -> str:
         database_id = self._database_ids[item_type]
+        if not database_id:
+            raise ValueError(f"Notion database for media type {item_type!r} is not configured")
         template_id = self._template_ids.get(item_type)
         logger.debug(
             "Creating Notion page [type=%s, title=%r, database_id=%s, template_id=%s]",
