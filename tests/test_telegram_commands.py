@@ -3,15 +3,15 @@ import asyncio
 from app.telegram.handler import TelegramClient, TelegramMessage, parse_supported_command
 
 
-def test_parse_addanime_text_command():
-    message = TelegramMessage(message_id=1, chat={"id": 123}, text="/addanime Naruto")
+def test_parse_addanime_without_title_returns_prompt_command():
+    message = TelegramMessage(message_id=1, chat={"id": 123}, text="/addanime")
 
     command = parse_supported_command(message)
 
     assert command is not None
-    assert command.kind == "add"
+    assert command.kind == "prompt_title"
     assert command.item_type == "anime"
-    assert command.title == "Naruto"
+    assert command.title is None
 
 
 def test_parse_addserie_without_title_returns_prompt_command():
@@ -36,8 +36,10 @@ def test_parse_addmovie_without_title_returns_prompt_command():
 
 def test_parse_old_formats_are_rejected():
     text_message = TelegramMessage(message_id=1, chat={"id": 123}, text="addmovie Dune")
+    slash_text_message = TelegramMessage(message_id=1, chat={"id": 123}, text="/addmovie Dune")
 
     assert parse_supported_command(text_message) is None
+    assert parse_supported_command(slash_text_message) is None
 
 
 class _FakeResponse:

@@ -13,6 +13,8 @@ def test_make_media_key_and_duplicate_match():
             page_id="page_1",
             title="Dune",
             media_type="Movie",
+            page_url="https://notion.so/page_1",
+            raw_properties={},
         )
     ]
 

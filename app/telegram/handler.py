@@ -100,12 +100,6 @@ def parse_supported_command(message: TelegramMessage) -> ParsedCommand | None:
         if text == command_text:
             return ParsedCommand(kind="prompt_title", item_type=item_type)
 
-        prefix = f"{command_text} "
-        if text.startswith(prefix) and len(text) > len(prefix):
-            title = text[len(prefix) :].strip()
-            if title:
-                return ParsedCommand(kind="add", item_type=item_type, title=title)
-
     return None
 
 

@@ -9,6 +9,8 @@ class NotionMediaRecord:
     page_id: str
     title: str
     media_type: str
+    page_url: str
+    raw_properties: dict[str, Any]
 
 
 def flatten_notion_pages(payload: dict[str, Any]) -> list[NotionMediaRecord]:
@@ -27,12 +29,14 @@ def flatten_notion_pages(payload: dict[str, Any]) -> list[NotionMediaRecord]:
             .get("name", "")
             .strip()
         )
-        if title and media_type:
+        if title:
             records.append(
                 NotionMediaRecord(
                     page_id=page.get("id", ""),
                     title=title,
                     media_type=media_type,
+                    page_url=page.get("url", ""),
+                    raw_properties=properties,
                 )
             )
 

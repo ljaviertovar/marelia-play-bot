@@ -23,6 +23,10 @@ class Settings(BaseModel):
     allowed_chat_ids: Set[int]
     dry_run: bool = False
 
+    @property
+    def notion_database_id(self) -> str | None:
+        return self.notion_anime_database_id
+
 
 _NOTION_ID_RE = re.compile(r"([0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})")
 
@@ -74,6 +78,13 @@ def _optional_notion_id(name: str) -> str | None:
     return _normalize_notion_id(name, value)
 
 
+def _optional_notion_id_with_fallback(name: str, fallback_name: str) -> str | None:
+    value = _optional_notion_id(name)
+    if value is not None:
+        return value
+    return _optional_notion_id(fallback_name)
+
+
 def _optional_non_empty(name: str) -> str | None:
     raw = os.environ.get(name)
     if raw is None:
@@ -107,9 +118,18 @@ def get_settings() -> Settings:
             ),
             telegram_contact_name=os.environ.get("TELEGRAM_CONTACT_NAME", "Marelia").strip() or "Marelia",
             notion_api_key=_optional_non_empty("NOTION_API_KEY"),
-            notion_anime_database_id=_optional_notion_id("NOTION_ANIME_DATABASE_ID"),
-            notion_serie_database_id=_optional_notion_id("NOTION_SERIE_DATABASE_ID"),
-            notion_movie_database_id=_optional_notion_id("NOTION_MOVIE_DATABASE_ID"),
+            notion_anime_database_id=_optional_notion_id_with_fallback(
+                "NOTION_ANIME_DATABASE_ID",
+                "NOTION_DATABASE_ID",
+            ),
+            notion_serie_database_id=_optional_notion_id_with_fallback(
+                "NOTION_SERIE_DATABASE_ID",
+                "NOTION_DATABASE_ID",
+            ),
+            notion_movie_database_id=_optional_notion_id_with_fallback(
+                "NOTION_MOVIE_DATABASE_ID",
+                "NOTION_DATABASE_ID",
+            ),
             notion_anime_template_id=_optional_notion_id("NOTION_ANIME_TEMPLATE_ID"),
             notion_serie_template_id=_optional_notion_id("NOTION_SERIE_TEMPLATE_ID"),
             notion_movie_template_id=_optional_notion_id("NOTION_MOVIE_TEMPLATE_ID"),

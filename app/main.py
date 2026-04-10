@@ -53,6 +53,7 @@ if (
     )
 media_service = MediaService(
     notion_client=notion_client,
+    telegram_client=telegram_client,
     dry_run=settings.dry_run,
     contact_name=settings.telegram_contact_name,
 )
@@ -61,11 +62,10 @@ media_service = MediaService(
 def _hello_message() -> str:
     name = html.escape(settings.telegram_contact_name)
     return (
-        f"Hi {name} 👋 \n\n"
-        "I can add entries to your Notion media database.\n"
-        "Use <code>/addanime &lt;title&gt;</code>, "
-        "<code>/addserie &lt;title&gt;</code>, or "
-        "<code>/addmovie &lt;title&gt;</code>."
+        f"Hi {name} 👋\n\n"
+        "I'm here to help with your media lists.\n"
+        "Start with <code>/addanime</code>, <code>/addserie</code>, or <code>/addmovie</code>, "
+        "then send me the title and I'll prepare it for Notion."
     )
 
 
@@ -135,8 +135,8 @@ async def telegram_webhook(request: Request) -> dict[str, bool]:
         await telegram_client.send_message(
             chat_id,
             (
-                f"⚠️ {html.escape(settings.telegram_contact_name)}, something went wrong on my side.\n\n"
-                "Please try again in a moment."
+                f"⚠️ Sorry, {html.escape(settings.telegram_contact_name)}.\n\n"
+                "Something went wrong on my side. Please try again in a moment."
             ),
         )
         return {"ok": True}

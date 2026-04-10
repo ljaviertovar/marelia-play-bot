@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -9,7 +11,7 @@ from app.notion.utils import NotionMediaRecord, flatten_notion_pages
 
 logger = logging.getLogger(__name__)
 
-NOTION_VERSION = "2022-06-28"
+NOTION_VERSION = "2026-03-11"
 
 
 def _title_prop(text: str) -> dict[str, Any]:
@@ -18,6 +20,80 @@ def _title_prop(text: str) -> dict[str, Any]:
 
 def _select_prop(name: str) -> dict[str, Any]:
     return {"select": {"name": name}}
+
+
+def _rich_text_prop(text: str) -> dict[str, Any]:
+    return {"rich_text": [{"text": {"content": text}}]}
+
+
+def _paragraph_block(text: str) -> dict[str, Any]:
+    return {
+        "object": "block",
+        "type": "paragraph",
+        "paragraph": {
+            "rich_text": [{"type": "text", "text": {"content": text}}],
+        },
+    }
+
+
+def _bulleted_item_block(text: str) -> dict[str, Any]:
+    return {
+        "object": "block",
+        "type": "bulleted_list_item",
+        "bulleted_list_item": {
+            "rich_text": [{"type": "text", "text": {"content": text}}],
+        },
+    }
+
+
+def _extract_block_text(block: dict[str, Any]) -> str:
+    block_type = block.get("type")
+    if not block_type:
+        return ""
+    rich_text = ((block.get(block_type) or {}).get("rich_text") or [])
+    return "".join(
+        item.get("plain_text") or item.get("text", {}).get("content", "")
+        for item in rich_text
+    ).strip()
+
+
+@dataclass(frozen=True)
+class NotionPageResult:
+    page_id: str
+    page_url: str
+    existed: bool
+    template_applied: bool
+
+
+class NotionAPIError(Exception):
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _extract_notion_error_message(response: httpx.Response) -> str:
+    try:
+        payload = response.json()
+    except ValueError:
+        return response.text.strip() or f"HTTP {response.status_code}"
+
+    message = payload.get("message")
+    if isinstance(message, str) and message.strip():
+        return message.strip()
+
+    code = payload.get("code")
+    if isinstance(code, str) and code.strip():
+        return code.strip()
+
+    return f"HTTP {response.status_code}"
+
+
+def _raise_for_notion_status(response: httpx.Response) -> None:
+    try:
+        response.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        detail = _extract_notion_error_message(response)
+        raise NotionAPIError(detail, status_code=response.status_code) from exc
 
 
 class NotionClient:
@@ -43,6 +119,8 @@ class NotionClient:
             "serie": serie_template_id,
             "movie": movie_template_id,
         }
+        self._data_source_ids: dict[str, str] = {}
+        self._database_properties: dict[str, dict[str, dict[str, Any]]] = {}
         self._client = httpx.AsyncClient(
             timeout=timeout_seconds,
             headers={
@@ -55,47 +133,256 @@ class NotionClient:
     async def close(self) -> None:
         await self._client.aclose()
 
-    async def search_by_title(self, title: str) -> list[NotionMediaRecord]:
-        results: list[NotionMediaRecord] = []
-        for database_id in self._database_ids.values():
-            if not database_id:
-                continue
-            response = await self._client.post(
-                f"https://api.notion.com/v1/databases/{database_id}/query",
-                json={
-                    "filter": {
-                        "property": "Name",
-                        "title": {"contains": title},
-                    }
-                },
-            )
-            response.raise_for_status()
-            results.extend(flatten_notion_pages(response.json()))
-        return results
-
-    async def create_media_page(self, title: str, item_type: str) -> str:
-        database_id = self._database_ids[item_type]
-        if not database_id:
-            raise ValueError(f"Notion database for media type {item_type!r} is not configured")
-        template_id = self._template_ids.get(item_type)
-        logger.debug(
-            "Creating Notion page [type=%s, title=%r, database_id=%s, template_id=%s]",
-            item_type,
-            title,
-            database_id,
-            template_id,
-        )
-        response = await self._client.post(
-            "https://api.notion.com/v1/pages",
+    async def search_by_title(self, title: str, item_type: str) -> list[NotionMediaRecord]:
+        data_source_id = await self._get_data_source_id(item_type)
+        response = await self._request(
+            "POST",
+            f"https://api.notion.com/v1/data_sources/{data_source_id}/query",
             json={
-                "parent": {"database_id": database_id},
-                "properties": {
-                    "Name": _title_prop(title),
-                    "Media Type": _select_prop(item_type.capitalize()),
+                "page_size": 50,
+                "filter": {
+                    "property": "Name",
+                    "title": {"contains": title},
                 },
-                # Reserved for a later iteration once the real Notion schema is confirmed.
-                "children": [],
             },
         )
-        response.raise_for_status()
-        return response.json()["id"]
+        results = flatten_notion_pages(response.json())
+        return [page for page in results if page.page_id]
+
+    async def save_media_page(self, title: str, item_type: str) -> NotionPageResult:
+        matches = await self.search_by_title(title, item_type)
+        existing = next((page for page in matches if self._matches_type(page, item_type)), None)
+        if existing:
+            await self._apply_template_to_page(existing.page_id, item_type)
+            await self._wait_for_template(existing.page_id)
+            await self._populate_page(existing.page_id, title, item_type)
+            return NotionPageResult(
+                page_id=existing.page_id,
+                page_url=existing.page_url,
+                existed=True,
+                template_applied=bool(self._template_ids.get(item_type)),
+            )
+
+        created = await self._create_blank_page(title, item_type)
+        await self._apply_template_to_page(created.page_id, item_type)
+        await self._wait_for_template(created.page_id)
+        await self._populate_page(created.page_id, title, item_type)
+        return created
+
+    async def _create_blank_page(self, title: str, item_type: str) -> NotionPageResult:
+        data_source_id = await self._get_data_source_id(item_type)
+        response = await self._request(
+            "POST",
+            "https://api.notion.com/v1/pages",
+            json={
+                "parent": {"type": "data_source_id", "data_source_id": data_source_id},
+                "properties": {"Name": _title_prop(title)},
+            },
+        )
+        payload = response.json()
+        return NotionPageResult(
+            page_id=payload["id"],
+            page_url=payload.get("url", ""),
+            existed=False,
+            template_applied=bool(self._template_ids.get(item_type)),
+        )
+
+    async def _apply_template_to_page(self, page_id: str, item_type: str) -> None:
+        template_id = self._template_ids.get(item_type)
+        if not template_id:
+            return
+        await self._request(
+            "PATCH",
+            f"https://api.notion.com/v1/pages/{page_id}",
+            json={
+                "template": {"type": "template_id", "template_id": template_id},
+                "erase_content": True,
+            },
+        )
+
+    async def _populate_page(self, page_id: str, title: str, item_type: str) -> None:
+        properties = await self._build_properties(item_type, title)
+        if properties:
+            await self._request(
+                "PATCH",
+                f"https://api.notion.com/v1/pages/{page_id}",
+                json={"properties": properties},
+            )
+
+        blocks = await self._list_block_children(page_id)
+        if self._has_generated_content(blocks, title):
+            return
+
+        await self._request(
+            "PATCH",
+            f"https://api.notion.com/v1/blocks/{page_id}/children",
+            json={
+                "children": self._build_fallback_blocks(title, item_type),
+            },
+        )
+
+    async def _build_properties(self, item_type: str, title: str) -> dict[str, Any]:
+        schema = await self._get_database_properties(item_type)
+        properties: dict[str, Any] = {}
+
+        if "Name" in schema:
+            properties["Name"] = _title_prop(title)
+
+        if "Media Type" in schema:
+            properties["Media Type"] = _select_prop(item_type.capitalize())
+
+        if "Type" in schema:
+            properties["Type"] = _select_prop(item_type.capitalize())
+
+        if "Source" in schema:
+            properties["Source"] = _rich_text_prop("Telegram")
+
+        return properties
+
+    async def _get_data_source_id(self, item_type: str) -> str:
+        cached = self._data_source_ids.get(item_type)
+        if cached:
+            return cached
+
+        database_id = self._database_ids.get(item_type)
+        if not database_id:
+            raise ValueError(f"Notion database for media type {item_type!r} is not configured")
+
+        response = await self._request(
+            "GET",
+            f"https://api.notion.com/v1/databases/{database_id}",
+        )
+        payload = response.json()
+        data_sources = payload.get("data_sources") or []
+        if not data_sources:
+            raise NotionAPIError(
+                f"Database {database_id} does not expose a data source for {item_type}.",
+            )
+
+        data_source_id = str((data_sources[0] or {}).get("id") or "").strip()
+        if not data_source_id:
+            raise NotionAPIError(
+                f"Could not resolve a valid data source id for {item_type}.",
+            )
+
+        self._data_source_ids[item_type] = data_source_id
+        return data_source_id
+
+    async def _get_database_properties(self, item_type: str) -> dict[str, dict[str, Any]]:
+        cached = self._database_properties.get(item_type)
+        if cached is not None:
+            return cached
+
+        database_id = self._database_ids.get(item_type)
+        if not database_id:
+            raise ValueError(f"Notion database for media type {item_type!r} is not configured")
+
+        response = await self._request(
+            "GET",
+            f"https://api.notion.com/v1/databases/{database_id}",
+        )
+        payload = response.json()
+        properties = payload.get("properties")
+        if not isinstance(properties, dict):
+            properties = {}
+        self._database_properties[item_type] = properties
+        return properties
+
+    async def _wait_for_template(
+        self,
+        page_id: str,
+        *,
+        attempts: int = 8,
+        delay_seconds: float = 1.0,
+    ) -> list[dict[str, Any]]:
+        last_blocks: list[dict[str, Any]] = []
+        for attempt in range(1, attempts + 1):
+            blocks = await self._list_block_children(page_id)
+            last_blocks = blocks
+            if blocks:
+                logger.debug(
+                    "Template/content detected on page [page_id=%s, attempt=%s, blocks=%s]",
+                    page_id,
+                    attempt,
+                    len(blocks),
+                )
+                return blocks
+            if attempt < attempts:
+                await asyncio.sleep(delay_seconds)
+        return last_blocks
+
+    async def _list_block_children(self, block_id: str) -> list[dict[str, Any]]:
+        response = await self._request(
+            "GET",
+            f"https://api.notion.com/v1/blocks/{block_id}/children?page_size=100",
+        )
+        payload = response.json()
+        results = payload.get("results")
+        return results if isinstance(results, list) else []
+
+    def _build_fallback_blocks(self, title: str, item_type: str) -> list[dict[str, Any]]:
+        label = item_type.capitalize()
+        return [
+            _paragraph_block(f"{label} entry prepared by Marelia Play Bot."),
+            _bulleted_item_block(f"Title: {title}"),
+            _bulleted_item_block(f"Type: {label}"),
+            _bulleted_item_block("Source: Telegram"),
+        ]
+
+    def _has_generated_content(self, blocks: list[dict[str, Any]], title: str) -> bool:
+        expected = {
+            f"Title: {title}".strip().lower(),
+            "Source: Telegram".lower(),
+        }
+        for block in blocks:
+            text = _extract_block_text(block).lower()
+            if text in expected:
+                return True
+        return False
+
+    def _matches_type(self, page: NotionMediaRecord, item_type: str) -> bool:
+        if not page.media_type:
+            return True
+        return page.media_type.strip().lower() == item_type.lower()
+
+    async def _request(
+        self,
+        method: str,
+        url: str,
+        *,
+        json: dict[str, Any] | None = None,
+        max_attempts: int = 4,
+    ) -> httpx.Response:
+        delay = 1.0
+        last_error: Exception | None = None
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                response = await self._client.request(method, url, json=json)
+                if response.status_code in {429, 500, 502, 503, 504}:
+                    retry_after = float(response.headers.get("Retry-After", delay))
+                    logger.warning(
+                        "Notion responded %s for %s %s, retrying in %ss (attempt %s/%s)",
+                        response.status_code,
+                        method,
+                        url,
+                        retry_after,
+                        attempt,
+                        max_attempts,
+                    )
+                    await asyncio.sleep(retry_after)
+                    delay = max(delay * 2, retry_after)
+                    continue
+
+                _raise_for_notion_status(response)
+                return response
+            except NotionAPIError:
+                raise
+            except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
+                last_error = exc
+                if attempt == max_attempts:
+                    break
+                await asyncio.sleep(delay)
+                delay *= 2
+
+        raise NotionAPIError(f"Notion request failed after retries: {last_error}")
