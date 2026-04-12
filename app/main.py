@@ -56,6 +56,7 @@ media_service = MediaService(
     telegram_client=telegram_client,
     dry_run=settings.dry_run,
     contact_name=settings.telegram_contact_name,
+    omdb_api_key=settings.omdb_api_key,
 )
 
 

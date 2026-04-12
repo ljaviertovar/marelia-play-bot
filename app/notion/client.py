@@ -44,7 +44,7 @@ def _url_prop(url: str) -> dict[str, Any]:
 
 @dataclass(frozen=True)
 class MediaEnrichment:
-    """Enrichment data from an external API (e.g. AniList) to apply to a Notion page."""
+    """Enrichment data from an external API (e.g. AniList / OMDB) to apply to a Notion page."""
 
     cover_url: str | None = None
     description: str | None = None
@@ -53,6 +53,11 @@ class MediaEnrichment:
     site_url: str | None = None
     romaji: str | None = None
     english: str | None = None
+    # Movie-specific fields
+    year: int | None = None
+    director: str | None = None
+    writer: str | None = None
+    actors: str | None = None
 
 
 def _paragraph_block(text: str) -> dict[str, Any]:
@@ -276,6 +281,14 @@ class NotionClient:
 
         if enrichment:
             await self._enrich_template_blocks(page_id, blocks, enrichment)
+            if not blocks and item_type == "movie":
+                movie_blocks = self._build_movie_body_blocks(enrichment)
+                if movie_blocks:
+                    await self._request(
+                        "PATCH",
+                        f"https://api.notion.com/v1/blocks/{page_id}/children",
+                        json={"children": movie_blocks},
+                    )
         elif not self._has_generated_content(blocks, title):
             await self._request(
                 "PATCH",
@@ -320,7 +333,7 @@ class NotionClient:
 
         if enrichment:
             if enrichment.genres:
-                for genre_key in ("Genres", "Genre"):
+                for genre_key in ("Genres", "Genre", "Gender"):
                     if genre_key in schema:
                         prop_type = schema[genre_key].get("type")
                         if prop_type == "multi_select":
@@ -336,7 +349,7 @@ class NotionClient:
                         )
                         break
             if enrichment.cover_url:
-                for cover_key in ("Cover", "cover"):
+                for cover_key in ("Cover", "cover", "Poster"):
                     if cover_key in schema:
                         prop_type = schema[cover_key].get("type")
                         if prop_type == "url":
@@ -345,7 +358,7 @@ class NotionClient:
                             properties[cover_key] = {
                                 "files": [{
                                     "type": "external",
-                                    "name": "cover",
+                                    "name": "poster",
                                     "external": {"url": enrichment.cover_url},
                                 }]
                             }
@@ -355,6 +368,9 @@ class NotionClient:
                     if url_key in schema and schema[url_key].get("type") == "url":
                         properties[url_key] = _url_prop(enrichment.site_url)
                         break
+            if enrichment.year is not None and "Year" in schema:
+                if schema["Year"].get("type") == "number":
+                    properties["Year"] = _number_prop(enrichment.year)
 
         return properties
 
@@ -469,6 +485,25 @@ class NotionClient:
             _bulleted_item_block("Source: Telegram"),
         ]
 
+    def _build_movie_body_blocks(self, enrichment: MediaEnrichment) -> list[dict[str, Any]]:
+        """Build body blocks for a new movie page when no template is applied."""
+        blocks: list[dict[str, Any]] = []
+        if enrichment.cover_url:
+            blocks.append({
+                "object": "block",
+                "type": "image",
+                "image": {"type": "external", "external": {"url": enrichment.cover_url}},
+            })
+        if enrichment.description:
+            blocks.append(_paragraph_block(enrichment.description[:2000]))
+        if enrichment.director:
+            blocks.append(_bulleted_item_block(f"Director: {enrichment.director}"))
+        if enrichment.writer:
+            blocks.append(_bulleted_item_block(f"Writer: {enrichment.writer}"))
+        if enrichment.actors:
+            blocks.append(_bulleted_item_block(f"Actors: {enrichment.actors}"))
+        return blocks
+
     async def _enrich_template_blocks(
         self,
         page_id: str,
@@ -519,14 +554,15 @@ class NotionClient:
                             await self._update_image_block(cb_id, enrichment.cover_url)
                 continue
 
-            # ── Toggle / Callout → look for Description section ───────────────
+            # ── Toggle / Callout → look for Description/Plot section ─────────
             if block_type in {"toggle", "callout"} and enrichment.description:
                 block_text = block_text_raw.lower()
+                is_plot_section = "description" in block_text or "plot" in block_text or "synopsis" in block_text
                 logger.info(
-                    "    → toggle/callout, contains 'description': %s",
-                    "description" in block_text,
+                    "    → toggle/callout, is plot section: %s",
+                    is_plot_section,
                 )
-                if "description" in block_text:
+                if is_plot_section:
                     children = await self._list_block_children(block_id)
                     logger.info("      children count: %d", len(children))
                     if children:
@@ -538,8 +574,9 @@ class NotionClient:
                             f"https://api.notion.com/v1/blocks/{block_id}/children",
                             json={"children": [_paragraph_block(enrichment.description[:2000])]},
                         )
-                        logger.info("      → appended description paragraph to empty callout")
+                        logger.info("      → appended plot paragraph to empty callout")
                 continue
+
 
             # ── Bullet items → fill Notes placeholders ────────────────────────
             if block_type == "bulleted_list_item":
@@ -612,6 +649,19 @@ class NotionClient:
         if lower.startswith("format"):
             value = (enrichment.format_name or "").replace("_", " ").title()
             return f"Format: {value}"
+        # Movie placeholders
+        if lower.startswith("director"):
+            value = enrichment.director or ""
+            return f"Director: {value}"
+        if lower.startswith("writer"):
+            value = enrichment.writer or ""
+            return f"Writer: {value}"
+        if lower.startswith("actors") or lower.startswith("cast"):
+            value = enrichment.actors or ""
+            return f"Actors: {value}"
+        if lower.startswith("plot") or lower.startswith("synopsis"):
+            value = (enrichment.description or "")[:2000]
+            return f"Plot: {value}" if lower.startswith("plot") else f"Synopsis: {value}"
         return None
 
     async def _fill_body_blocks(

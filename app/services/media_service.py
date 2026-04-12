@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import html
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Protocol
 
 from app.media.anilist import AniListClient, AniListMedia, AniListResult
+from app.media.omdb import OmdbClient, OmdbMovie
 from app.notion.client import MediaEnrichment, NotionAPIError, NotionClient, NotionPageResult
 
 logger = logging.getLogger(__name__)
@@ -14,6 +16,21 @@ SUPPORTED_TYPES = ("anime", "serie", "movie")
 
 # Maximum options shown when listing / confirming results
 _MAX_OPTIONS = 15
+
+_YEAR_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
+
+
+def _parse_title_and_year(user_input: str) -> tuple[str, int | None]:
+    """Extract a 4-digit year from user input and return (title, year).
+
+    E.g. 'Project Hail Mary 2026' → ('Project Hail Mary', 2026)
+    """
+    match = _YEAR_RE.search(user_input)
+    if match:
+        year = int(match.group(1))
+        title = (user_input[: match.start()] + user_input[match.end() :]).strip()
+        return title, year
+    return user_input.strip(), None
 
 
 class TelegramGateway(Protocol):
@@ -49,6 +66,7 @@ class MediaService:
         telegram_client: TelegramGateway,
         dry_run: bool,
         contact_name: str,
+        omdb_api_key: str | None = None,
     ) -> None:
         self._notion = notion_client
         self._telegram = telegram_client
@@ -58,6 +76,7 @@ class MediaService:
         self._pending_selection: dict[int, _SelectionState] = {}
         self._pending_confirmation: dict[int, _ConfirmationState] = {}
         self._anilist = AniListClient()
+        self._omdb = OmdbClient(omdb_api_key) if omdb_api_key else None
 
     def is_waiting_for_title(self, chat_id: int) -> bool:
         return chat_id in self._pending_input_mode
@@ -160,7 +179,7 @@ class MediaService:
         self, chat_id: int, item_type: str, romaji: str
     ) -> ProcessResult:
         """Search AniList Media by romaji; loop back to confirmation if still no exact match."""
-        await self._telegram.send_message(chat_id, self._searching_message(romaji))
+        await self._telegram.send_message(chat_id, self._searching_message(romaji, item_type))
 
         anilist_media = await self._anilist.search_anime(romaji)
 
@@ -191,7 +210,7 @@ class MediaService:
             return ProcessResult(message=self._prompt_for_title(item_type))
 
         if item_type == "anime":
-            await self._telegram.send_message(chat_id, self._searching_message(clean_title))
+            await self._telegram.send_message(chat_id, self._searching_message(clean_title, item_type))
             results = await self._anilist.search_anime_list(clean_title)
 
             if results:
@@ -204,11 +223,48 @@ class MediaService:
 
             # No results from list — fall through to save without enrichment
             await self._telegram.send_message(chat_id, self._progress_message(item_type, clean_title))
+        elif item_type == "movie":
+            return await self._save_movie(chat_id=chat_id, raw_input=clean_title)
         else:
             await self._telegram.send_message(chat_id, self._progress_message(item_type, clean_title))
 
         return await self._do_notion_save(
             chat_id=chat_id, item_type=item_type, title=clean_title, enrichment=None
+        )
+
+    async def _save_movie(self, *, chat_id: int, raw_input: str) -> ProcessResult:
+        title, year = _parse_title_and_year(raw_input)
+        logger.info(
+            "Movie search [chat_id=%s, title=%r, year=%s]", chat_id, title, year
+        )
+
+        await self._telegram.send_message(chat_id, self._searching_message(title, "movie"))
+
+        if self._omdb is None:
+            await self._telegram.send_message(
+                chat_id, self._progress_message("movie", title)
+            )
+            return await self._do_notion_save(
+                chat_id=chat_id, item_type="movie", title=title, enrichment=None
+            )
+
+        omdb_movie = await self._omdb.search_movie(title, year)
+
+        if omdb_movie is None:
+            not_found_msg = (
+                f"🔎 I couldn't find <b>{html.escape(title)}</b>"
+                + (f" ({year})" if year else "")
+                + " on OMDB.\n\nTry a different title or include the year, e.g. <code>Inception 2010</code>."
+            )
+            return ProcessResult(message=not_found_msg)
+
+        enrichment = self._build_movie_enrichment(omdb_movie)
+        display_title = omdb_movie.title
+        await self._telegram.send_message(
+            chat_id, self._progress_message("movie", display_title)
+        )
+        return await self._do_notion_save(
+            chat_id=chat_id, item_type="movie", title=display_title, enrichment=enrichment
         )
 
     async def _do_notion_save(
@@ -256,6 +312,18 @@ class MediaService:
         )
 
     @staticmethod
+    def _build_movie_enrichment(movie: OmdbMovie) -> MediaEnrichment:
+        return MediaEnrichment(
+            cover_url=movie.poster_url,
+            description=movie.plot,
+            genres=movie.genres or None,
+            year=movie.year,
+            director=movie.director,
+            writer=movie.writer,
+            actors=movie.actors,
+        )
+
+    @staticmethod
     def _titles_match(user_title: str, media: AniListMedia) -> bool:
         normalized = user_title.strip().lower()
         return (
@@ -280,18 +348,26 @@ class MediaService:
     def _cancelled_message(self) -> ProcessResult:
         return ProcessResult(
             message=(
-                f"❌ Cancelled. Send <code>/addanime</code> again whenever you're ready, "
-                f"{html.escape(self._contact_name)}."
+                f"❌ Cancelled. {html.escape(self._contact_name)}, "
+                "send <code>/addanime</code>, <code>/addserie</code>, or <code>/addmovie</code> whenever you're ready."
             )
         )
 
     def _prompt_for_title(self, item_type: str) -> str:
+        if item_type == "movie":
+            return (
+                f"😉 Got it! {html.escape(self._contact_name)}.\n\n"
+                f"Send me the {self._icon(item_type)} movie title."
+                " You can also include the year for a more precise match, e.g. <code>Inception</code> or <code>Inception 2010</code>."
+            )
         return (
             f"😉 Got it! {html.escape(self._contact_name)}.\n\n"
             f"Now send me the {self._icon(item_type)} {html.escape(self._label(item_type))} title."
         )
 
-    def _searching_message(self, title: str) -> str:
+    def _searching_message(self, title: str, item_type: str = "anime") -> str:
+        if item_type == "movie":
+            return f"🔍 Looking up <b>{html.escape(title)}</b> on OMDB..."
         return f"🔍 Looking up <b>{html.escape(title)}</b> on AniList..."
 
     def _selection_message(self, original: str, results: list[AniListResult]) -> str:

@@ -20,6 +20,7 @@ class Settings(BaseModel):
     notion_anime_template_id: str | None = None
     notion_serie_template_id: str | None = None
     notion_movie_template_id: str | None = None
+    omdb_api_key: str | None = None
     allowed_chat_ids: Set[int]
     dry_run: bool = False
 
@@ -133,6 +134,7 @@ def get_settings() -> Settings:
             notion_anime_template_id=_optional_notion_id("NOTION_ANIME_TEMPLATE_ID"),
             notion_serie_template_id=_optional_notion_id("NOTION_SERIE_TEMPLATE_ID"),
             notion_movie_template_id=_optional_notion_id("NOTION_MOVIE_TEMPLATE_ID"),
+            omdb_api_key=_optional_non_empty("OMDB_API"),
             allowed_chat_ids=_parse_allowed_chat_ids(os.environ["ALLOWED_CHAT_IDS"]),
             dry_run=_parse_bool(os.environ.get("DRY_RUN")),
         )
