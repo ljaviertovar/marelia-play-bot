@@ -51,6 +51,12 @@ class _SelectionState:
 
 
 @dataclass
+class _SerieSelectionState:
+    """Waiting for user to pick a TVMaze show from search results."""
+    options: list[TvMazeShow] = field(default_factory=list)
+
+
+@dataclass
 class _ConfirmationState:
     """Waiting for user to confirm/pick when a Media result doesn't match exactly."""
     item_type: str
@@ -76,6 +82,7 @@ class MediaService:
         self._pending_input_mode: dict[int, str] = {}
         self._pending_selection: dict[int, _SelectionState] = {}
         self._pending_confirmation: dict[int, _ConfirmationState] = {}
+        self._pending_serie_selection: dict[int, _SerieSelectionState] = {}
         self._anilist = AniListClient()
         self._omdb = OmdbClient(omdb_api_key) if omdb_api_key else None
         self._tvmaze = TvMazeClient()
@@ -84,7 +91,7 @@ class MediaService:
         return chat_id in self._pending_input_mode
 
     def is_waiting_for_selection(self, chat_id: int) -> bool:
-        return chat_id in self._pending_selection
+        return chat_id in self._pending_selection or chat_id in self._pending_serie_selection
 
     def is_waiting_for_confirmation(self, chat_id: int) -> bool:
         return chat_id in self._pending_confirmation
@@ -99,6 +106,7 @@ class MediaService:
         self._pending_input_mode.pop(chat_id, None)
         self._pending_selection.pop(chat_id, None)
         self._pending_confirmation.pop(chat_id, None)
+        self._pending_serie_selection.pop(chat_id, None)
 
     def clear_input_mode(self, chat_id: int) -> None:
         self._pending_input_mode.pop(chat_id, None)
@@ -129,6 +137,9 @@ class MediaService:
         return await self._save_media(chat_id=chat_id, item_type=item_type, title=title)
 
     async def process_confirmation(self, *, chat_id: int, choice_text: str) -> ProcessResult:
+        # --- Serie selection: user picks from TVMaze results ---
+        if chat_id in self._pending_serie_selection:
+            return await self._handle_serie_selection_choice(chat_id, choice_text)
         # --- Phase 1: user picks from the initial Page-list ---
         if chat_id in self._pending_selection:
             return await self._handle_selection_choice(chat_id, choice_text)
@@ -136,6 +147,30 @@ class MediaService:
         if chat_id in self._pending_confirmation:
             return await self._handle_confirmation_choice(chat_id, choice_text)
         return ProcessResult(message=self._idle_message())
+
+    async def _handle_serie_selection_choice(self, chat_id: int, choice_text: str) -> ProcessResult:
+        state = self._pending_serie_selection.pop(chat_id)
+        text = choice_text.strip()
+
+        if text.lower() in {"/cancel", "cancel"}:
+            return self._cancelled_message()
+
+        if not text.isdigit() or not (1 <= int(text) <= len(state.options)):
+            self._pending_serie_selection[chat_id] = state
+            return ProcessResult(
+                message=f"⚠️ Reply with a number between 1 and {len(state.options)}, or /cancel."
+            )
+
+        chosen = state.options[int(text) - 1]
+        logger.info(
+            "Serie selection choice [chat_id=%s]: #%s → %r",
+            chat_id, text, chosen.title,
+        )
+        enrichment = self._build_serie_enrichment(chosen)
+        await self._telegram.send_message(chat_id, self._progress_message("serie", chosen.title))
+        return await self._do_notion_save(
+            chat_id=chat_id, item_type="serie", title=chosen.title, enrichment=enrichment
+        )
 
     async def _handle_selection_choice(self, chat_id: int, choice_text: str) -> ProcessResult:
         state = self._pending_selection.pop(chat_id)
@@ -244,9 +279,9 @@ class MediaService:
 
         await self._telegram.send_message(chat_id, self._searching_message(title, "serie"))
 
-        tvmaze_show = await self._tvmaze.search_show(title)
+        shows = await self._tvmaze.search_shows(title)
 
-        if tvmaze_show is None:
+        if not shows:
             not_found_msg = (
                 f"🔎 I couldn't find <b>{html.escape(title)}</b>"
                 + (f" ({year})" if year else "")
@@ -254,14 +289,9 @@ class MediaService:
             )
             return ProcessResult(message=not_found_msg)
 
-        enrichment = self._build_serie_enrichment(tvmaze_show)
-        display_title = tvmaze_show.title
-        await self._telegram.send_message(
-            chat_id, self._progress_message("serie", display_title)
-        )
-        return await self._do_notion_save(
-            chat_id=chat_id, item_type="serie", title=display_title, enrichment=enrichment
-        )
+        capped = shows[:_MAX_OPTIONS]
+        self._pending_serie_selection[chat_id] = _SerieSelectionState(options=capped)
+        return ProcessResult(message=self._serie_selection_message(title, capped))
 
     async def _save_movie(self, *, chat_id: int, raw_input: str) -> ProcessResult:
         title, year = _parse_title_and_year(raw_input)
@@ -349,6 +379,8 @@ class MediaService:
             description=show.summary,
             genres=show.genres or None,
             channel_name=show.channel_name,
+            start_date=show.premiered,
+            end_date=show.ended,
         )
 
     @staticmethod
@@ -411,6 +443,25 @@ class MediaService:
         if item_type == "serie":
             return f"🔍 Looking up <b>{html.escape(title)}</b> on TVMaze..."
         return f"🔍 Looking up <b>{html.escape(title)}</b> on AniList..."
+
+    def _serie_selection_message(self, original: str, shows: list[TvMazeShow]) -> str:
+        lines = [
+            f"📺 Results for <b>{html.escape(original)}</b>:",
+            "",
+        ]
+        for i, show in enumerate(shows, 1):
+            channel = f" · <i>{html.escape(show.channel_name)}</i>" if show.channel_name else ""
+            year = f" ({show.year})" if show.year else ""
+            summary_preview = ""
+            if show.summary:
+                trimmed = show.summary[:100]
+                if len(show.summary) > 100:
+                    trimmed += "…"
+                summary_preview = f"\n   <i>{html.escape(trimmed)}</i>"
+            lines.append(f"{i}. <b>{html.escape(show.title)}</b>{year}{channel}{summary_preview}")
+        lines.append("")
+        lines.append("Reply with the number, or /cancel to abort.")
+        return "\n".join(lines)
 
     def _selection_message(self, original: str, results: list[AniListResult]) -> str:
         lines = [

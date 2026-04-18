@@ -29,6 +29,8 @@ class TvMazeShow:
     channel_name: str | None = None
     status: str | None = None
     imdb_id: str | None = None
+    premiered: str | None = None
+    ended: str | None = None
 
 
 class TvMazeClient:
@@ -38,7 +40,7 @@ class TvMazeClient:
     async def close(self) -> None:
         await self._client.aclose()
 
-    async def search_show(self, query: str) -> TvMazeShow | None:
+    async def search_shows(self, query: str) -> list[TvMazeShow]:
         logger.info("TVMaze 🔎 searching [query=%r]", query)
 
         try:
@@ -50,15 +52,15 @@ class TvMazeClient:
             results = response.json()
         except httpx.HTTPError as exc:
             logger.warning("TVMaze ❌ request failed [query=%r]: %s", query, exc)
-            return None
+            return []
 
         if not results:
             logger.info("TVMaze 🔍 no results for [query=%r]", query)
-            return None
+            return []
 
-        # Take the highest-scoring result
-        top = results[0].get("show") or {}
-        return self._parse_show(top)
+        shows = [self._parse_show(item.get("show") or {}) for item in results if item.get("show")]
+        logger.info("TVMaze 📋 found %d results for [query=%r]", len(shows), query)
+        return shows
 
     def _parse_show(self, show: dict) -> TvMazeShow:
         def _clean(value: object) -> str | None:
@@ -106,6 +108,8 @@ class TvMazeClient:
             channel_name=channel_name,
             status=_clean(show.get("status")),
             imdb_id=imdb_id,
+            premiered=_clean(show.get("premiered")),
+            ended=_clean(show.get("ended")),
         )
 
         logger.info(

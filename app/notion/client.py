@@ -42,6 +42,13 @@ def _url_prop(url: str) -> dict[str, Any]:
     return {"url": url}
 
 
+def _date_prop(start: str, end: str | None = None) -> dict[str, Any]:
+    payload: dict[str, Any] = {"start": start}
+    if end:
+        payload["end"] = end
+    return {"date": payload}
+
+
 @dataclass(frozen=True)
 class MediaEnrichment:
     """Enrichment data from an external API (e.g. AniList / OMDB) to apply to a Notion page."""
@@ -60,6 +67,8 @@ class MediaEnrichment:
     actors: str | None = None
     # Serie-specific fields
     channel_name: str | None = None
+    start_date: str | None = None
+    end_date: str | None = None
 
 
 def _paragraph_block(text: str) -> dict[str, Any]:
@@ -382,6 +391,16 @@ class NotionClient:
             if enrichment.year is not None and "Year" in schema:
                 if schema["Year"].get("type") == "number":
                     properties["Year"] = _number_prop(enrichment.year)
+            if enrichment.start_date:
+                for start_key in ("Start Date", "Premiered", "Start"):
+                    if start_key in schema and schema[start_key].get("type") == "date":
+                        properties[start_key] = _date_prop(enrichment.start_date)
+                        break
+            if enrichment.end_date:
+                for end_key in ("End Date", "Ended", "End"):
+                    if end_key in schema and schema[end_key].get("type") == "date":
+                        properties[end_key] = _date_prop(enrichment.end_date)
+                        break
 
         return properties
 
