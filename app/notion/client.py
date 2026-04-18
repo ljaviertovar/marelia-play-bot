@@ -58,6 +58,8 @@ class MediaEnrichment:
     director: str | None = None
     writer: str | None = None
     actors: str | None = None
+    # Serie-specific fields
+    channel_name: str | None = None
 
 
 def _paragraph_block(text: str) -> dict[str, Any]:
@@ -289,6 +291,14 @@ class NotionClient:
                         f"https://api.notion.com/v1/blocks/{page_id}/children",
                         json={"children": movie_blocks},
                     )
+            elif not blocks and item_type == "serie":
+                serie_blocks = self._build_serie_body_blocks(enrichment)
+                if serie_blocks:
+                    await self._request(
+                        "PATCH",
+                        f"https://api.notion.com/v1/blocks/{page_id}/children",
+                        json={"children": serie_blocks},
+                    )
         elif not self._has_generated_content(blocks, title):
             await self._request(
                 "PATCH",
@@ -485,6 +495,21 @@ class NotionClient:
             _bulleted_item_block("Source: Telegram"),
         ]
 
+    def _build_serie_body_blocks(self, enrichment: MediaEnrichment) -> list[dict[str, Any]]:
+        """Build body blocks for a new serie page when no template is applied."""
+        blocks: list[dict[str, Any]] = []
+        if enrichment.cover_url:
+            blocks.append({
+                "object": "block",
+                "type": "image",
+                "image": {"type": "external", "external": {"url": enrichment.cover_url}},
+            })
+        if enrichment.description:
+            blocks.append(_paragraph_block(enrichment.description[:2000]))
+        if enrichment.channel_name:
+            blocks.append(_bulleted_item_block(f"Channel: {enrichment.channel_name}"))
+        return blocks
+
     def _build_movie_body_blocks(self, enrichment: MediaEnrichment) -> list[dict[str, Any]]:
         """Build body blocks for a new movie page when no template is applied."""
         blocks: list[dict[str, Any]] = []
@@ -554,10 +579,15 @@ class NotionClient:
                             await self._update_image_block(cb_id, enrichment.cover_url)
                 continue
 
-            # ── Toggle / Callout → look for Description/Plot section ─────────
+            # ── Toggle / Callout → look for Description/Plot/Summary section ──
             if block_type in {"toggle", "callout"} and enrichment.description:
                 block_text = block_text_raw.lower()
-                is_plot_section = "description" in block_text or "plot" in block_text or "synopsis" in block_text
+                is_plot_section = (
+                    "description" in block_text
+                    or "plot" in block_text
+                    or "synopsis" in block_text
+                    or "summary" in block_text
+                )
                 logger.info(
                     "    → toggle/callout, is plot section: %s",
                     is_plot_section,
@@ -662,6 +692,12 @@ class NotionClient:
         if lower.startswith("plot") or lower.startswith("synopsis"):
             value = (enrichment.description or "")[:2000]
             return f"Plot: {value}" if lower.startswith("plot") else f"Synopsis: {value}"
+        if lower.startswith("summary"):
+            value = (enrichment.description or "")[:2000]
+            return f"Summary: {value}"
+        if lower.startswith("channel"):
+            value = enrichment.channel_name or ""
+            return f"Channel: {value}"
         return None
 
     async def _fill_body_blocks(

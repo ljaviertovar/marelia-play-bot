@@ -8,6 +8,7 @@ from typing import Protocol
 
 from app.media.anilist import AniListClient, AniListMedia, AniListResult
 from app.media.omdb import OmdbClient, OmdbMovie
+from app.media.tvmaze import TvMazeClient, TvMazeShow
 from app.notion.client import MediaEnrichment, NotionAPIError, NotionClient, NotionPageResult
 
 logger = logging.getLogger(__name__)
@@ -77,6 +78,7 @@ class MediaService:
         self._pending_confirmation: dict[int, _ConfirmationState] = {}
         self._anilist = AniListClient()
         self._omdb = OmdbClient(omdb_api_key) if omdb_api_key else None
+        self._tvmaze = TvMazeClient()
 
     def is_waiting_for_title(self, chat_id: int) -> bool:
         return chat_id in self._pending_input_mode
@@ -225,11 +227,40 @@ class MediaService:
             await self._telegram.send_message(chat_id, self._progress_message(item_type, clean_title))
         elif item_type == "movie":
             return await self._save_movie(chat_id=chat_id, raw_input=clean_title)
+        elif item_type == "serie":
+            return await self._save_serie(chat_id=chat_id, raw_input=clean_title)
         else:
             await self._telegram.send_message(chat_id, self._progress_message(item_type, clean_title))
 
         return await self._do_notion_save(
             chat_id=chat_id, item_type=item_type, title=clean_title, enrichment=None
+        )
+
+    async def _save_serie(self, *, chat_id: int, raw_input: str) -> ProcessResult:
+        title, year = _parse_title_and_year(raw_input)
+        logger.info(
+            "Serie search [chat_id=%s, title=%r, year=%s]", chat_id, title, year
+        )
+
+        await self._telegram.send_message(chat_id, self._searching_message(title, "serie"))
+
+        tvmaze_show = await self._tvmaze.search_show(title)
+
+        if tvmaze_show is None:
+            not_found_msg = (
+                f"🔎 I couldn't find <b>{html.escape(title)}</b>"
+                + (f" ({year})" if year else "")
+                + " on TVMaze.\n\nTry a different title or include the year, e.g. <code>Breaking Bad 2008</code>."
+            )
+            return ProcessResult(message=not_found_msg)
+
+        enrichment = self._build_serie_enrichment(tvmaze_show)
+        display_title = tvmaze_show.title
+        await self._telegram.send_message(
+            chat_id, self._progress_message("serie", display_title)
+        )
+        return await self._do_notion_save(
+            chat_id=chat_id, item_type="serie", title=display_title, enrichment=enrichment
         )
 
     async def _save_movie(self, *, chat_id: int, raw_input: str) -> ProcessResult:
@@ -312,6 +343,15 @@ class MediaService:
         )
 
     @staticmethod
+    def _build_serie_enrichment(show: TvMazeShow) -> MediaEnrichment:
+        return MediaEnrichment(
+            cover_url=show.poster_url,
+            description=show.summary,
+            genres=show.genres or None,
+            channel_name=show.channel_name,
+        )
+
+    @staticmethod
     def _build_movie_enrichment(movie: OmdbMovie) -> MediaEnrichment:
         return MediaEnrichment(
             cover_url=movie.poster_url,
@@ -368,6 +408,8 @@ class MediaService:
     def _searching_message(self, title: str, item_type: str = "anime") -> str:
         if item_type == "movie":
             return f"🔍 Looking up <b>{html.escape(title)}</b> on OMDB..."
+        if item_type == "serie":
+            return f"🔍 Looking up <b>{html.escape(title)}</b> on TVMaze..."
         return f"🔍 Looking up <b>{html.escape(title)}</b> on AniList..."
 
     def _selection_message(self, original: str, results: list[AniListResult]) -> str:
