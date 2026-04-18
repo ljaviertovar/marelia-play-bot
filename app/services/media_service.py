@@ -451,7 +451,7 @@ class MediaService:
             intro = (
                 f"{self._icon(item_type)} <b>{html.escape(title)}</b> is already in your "
                 f"{html.escape(self._collection_label(item_type).capitalize())} List.\n"
-                "I've refreshed the template and completed the available details."
+                "I've just updated the missing information."
             )
         else:
             intro = (

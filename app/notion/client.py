@@ -346,10 +346,11 @@ class NotionClient:
                 for genre_key in ("Genres", "Genre", "Gender"):
                     if genre_key in schema:
                         prop_type = schema[genre_key].get("type")
-                        if prop_type == "multi_select":
+                        if prop_type == "multi_select" or prop_type == "select":
+                            # Always use multi_select: genre fields are multi-valued by nature.
+                            # Schema inference may report "select" even when the real type is
+                            # "multi_select", so we trust the actual Notion property definition.
                             properties[genre_key] = _multi_select_prop(enrichment.genres)
-                        elif prop_type == "select":
-                            properties[genre_key] = _select_prop(enrichment.genres[0])
                         break
             if enrichment.format_name:
                 for fmt_key in ("Format", "format"):
